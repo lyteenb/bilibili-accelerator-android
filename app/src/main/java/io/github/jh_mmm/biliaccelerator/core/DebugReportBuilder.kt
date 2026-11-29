@@ -86,6 +86,51 @@ object DebugReportBuilder {
 
     private val timestampFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
 
+    private fun appendPlaybackSummary(out: StringBuilder, debugEvents: DebugEventSnapshot) {
+        val recent = debugEvents.events.filter { it.playback != null }
+            .groupBy { event ->
+                val playback = requireNotNull(event.playback)
+                Triple(event.source, playback.playbackId, playback.requestId)
+            }
+            .values.sortedByDescending { group -> group.maxOf { it.timestamp } }.take(20)
+        out.appendLine("【最近 BTR 请求】")
+        if (recent.isEmpty()) out.appendLine("<empty>")
+        for (group in recent) {
+            val events = group.sortedBy { it.timestamp }.mapNotNull { it.playback }
+            val key = events.first()
+            val start = events.firstOrNull { it.stage == PlaybackDebugStage.REQUEST }
+            val end = events.lastOrNull { it.stage == PlaybackDebugStage.END }
+            val firstBody = events.firstOrNull { it.stage == PlaybackDebugStage.FIRST_BODY }
+            val route = events.lastOrNull { it.stage == PlaybackDebugStage.ROUTE }
+            val upstream = events.filter { it.stage == PlaybackDebugStage.UPSTREAM }.joinToString(" → ") {
+                "${it.status ?: "?"}@${it.host ?: "?"}×${it.count ?: 1}"
+            }
+            out.appendLine(
+                "source=${group.first().source ?: "module"} playback=${key.playbackId} request=${key.requestId}" +
+                    " method=${start?.path ?: "-"} path=${end?.path ?: route?.path ?: "-"}" +
+                    " upstream=${upstream.ifEmpty { "-" }}" +
+                    " first_body_ms=${firstBody?.elapsedMs ?: "-"} bytes=${end?.bytes ?: "-"}" +
+                    " downstream=${end?.status ?: firstBody?.status ?: "-"} result=${end?.result ?: "PENDING_OR_MISSING"}"
+            )
+        }
+        out.appendLine()
+    }
+
+    private fun appendTransportSummary(out: StringBuilder, snapshot: DebugEventSnapshot) {
+        out.appendLine("【Debug 日志传输】 report_evicted=${snapshot.droppedCount}")
+        out.appendLine("快照仅包含已接收事件。宿主计数以最后一次收到的批次为准。")
+        if (snapshot.transport.isEmpty()) out.appendLine("<empty>")
+        for (entry in snapshot.transport) {
+            out.appendLine(
+                "source=${entry.source} last_received=${formatTimestamp(entry.lastReceivedAt)}" +
+                    " host_overflow=${entry.hostOverflow} provider_rejected=${entry.providerRejected}" +
+                    " broadcast_submitted=${entry.broadcastSubmitted} broadcast_received=${entry.broadcastReceived}" +
+                    " transport_failed=${entry.transportFailed}"
+            )
+        }
+        out.appendLine()
+    }
+
     fun build(
         snapshot: StatsSnapshot,
         config: AcceleratorConfig,
@@ -108,10 +153,13 @@ object DebugReportBuilder {
         sb.appendLine("============================================================")
         sb.appendLine(" Bili Accelerator Android - DETAILED DEBUG REPORT")
         sb.appendLine("============================================================")
-        sb.appendLine("报告格式版本: 2")
+        sb.appendLine("报告格式版本: 3")
         sb.appendLine("生成时间: $generated")
         sb.appendLine("说明: 本报告不包含完整媒体 URL 或鉴权 token，仅包含 Host、状态和统计字段。")
         sb.appendLine()
+
+        appendPlaybackSummary(sb, debugEvents)
+        appendTransportSummary(sb, debugEvents)
 
         sb.appendLine("【应用信息】")
         sb.appendLine("包名: ${environment.packageName}")
@@ -173,8 +221,11 @@ object DebugReportBuilder {
         if (debugEvents.events.isEmpty()) {
             sb.appendLine("<empty>")
         } else {
-            debugEvents.events.sortedBy { it.timestamp }.forEach { event ->
-                sb.appendLine("[${formatTimestamp(event.timestamp)}] [${event.category}] ${event.message}")
+            debugEvents.events.sortedWith(compareBy<DebugEvent> { it.timestamp }
+                .thenBy { it.playback?.requestId ?: 0L }
+                .thenBy { it.playback?.stage?.ordinal ?: 0 }).forEach { event ->
+                val detail = event.playback?.let { "source=${event.source ?: "module"} ${it.line()}" } ?: event.message
+                sb.appendLine("[${formatTimestamp(event.timestamp)}] [${event.category}] $detail")
             }
         }
         sb.appendLine()

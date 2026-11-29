@@ -138,7 +138,8 @@ class StatsReceiver : BroadcastReceiver() {
             io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.ingestHostEvents(
                 intent.getStringExtra(StatsProvider.EXTRA_DEBUG_EVENTS),
                 trustedCreator,
-                intent.getStringExtra(EXTRA_CLIENT_PROCESS)
+                intent.getStringExtra(EXTRA_CLIENT_PROCESS),
+                viaBroadcast = true
             )
             return
         }

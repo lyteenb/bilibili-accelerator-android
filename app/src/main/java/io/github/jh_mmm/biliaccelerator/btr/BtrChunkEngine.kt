@@ -2,6 +2,8 @@ package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
 import io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugPath
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugResult
 import io.github.jh_mmm.biliaccelerator.core.RelayHealthRegistry
 import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.hook.RemoteClient
@@ -134,10 +136,9 @@ object BtrChunkEngine {
             val count = totalChunks.get()
             val bytes = totalBytes.get()
             val status = outcome.name.lowercase(Locale.ROOT)
-            DebugEventBuffer.record(
-                "BTR",
+            DebugEventBuffer.recordLazy("BTR") {
                 "stream-$status session=$sessionId chunks=$count bytes=$bytes cdns=${hitHosts.size} requested=$requestedBytes"
-            )
+            }
             if (outcome != TransferOutcome.COMPLETE || count == 0) return
 
             val avgLatency = totalLatency.get() / count
@@ -244,6 +245,7 @@ object BtrChunkEngine {
         val userAgent: String,
         val playerReferer: String?,
         val callFactory: (OkHttpClient, Request) -> Call,
+        val trace: BtrRequestTrace?,
         val excludedFallbackUrl: String? = null,
         val failures: AtomicInteger = AtomicInteger()
     ) {
@@ -266,7 +268,7 @@ object BtrChunkEngine {
             val causes = RouteFailure.entries.filter { flags and it.bit != 0 }.joinToString("+") { it.label }
             DebugEventBuffer.record("BTR", "$stage failure=${causes.ifEmpty { "unavailable" }}")
         }
-        writeError(out, 502, "Bad Gateway")
+        writeError(out, 502, "Bad Gateway", trace = source.trace)
     }
 
     private enum class PipeResult { COMPLETE, FAILED_BEFORE_RESPONSE, FAILED_AFTER_RESPONSE }
@@ -300,8 +302,41 @@ object BtrChunkEngine {
     ) {
         val source = SourceRequest(
             session, stream, userAgent ?: session.userAgent ?: DEFAULT_USER_AGENT,
-            BtrHttpSafety.validatedPlayerReferer(referer), callFactory
+            BtrHttpSafety.validatedPlayerReferer(referer), callFactory,
+            BtrRequestTrace.start(session, head, range.isPartial)
         )
+        try {
+            pipeResponse(source, range, head, out, concurrency, chunkSizeKb, autoConcurrency, autoChunkSize, proxyPort)
+        } catch (error: InterruptedException) {
+            source.trace?.result(PlaybackDebugResult.CANCELLED)
+            throw error
+        } catch (error: IOException) {
+            source.trace?.result(writeFailure(error, stream))
+            throw error
+        } finally {
+            source.trace?.finish(cancelled = stream.isClosed)
+        }
+    }
+
+    private fun writeFailure(error: IOException, stream: BtrCallRegistry.Stream): PlaybackDebugResult = when {
+        error is BtrDownstreamWriteException -> PlaybackDebugResult.DOWNSTREAM_CLOSED
+        stream.isClosed -> PlaybackDebugResult.CANCELLED
+        else -> PlaybackDebugResult.FAILED
+    }
+
+    private fun pipeResponse(
+        source: SourceRequest,
+        range: BtrRangeRequest,
+        head: Boolean,
+        out: OutputStream,
+        concurrency: Int,
+        chunkSizeKb: Int,
+        autoConcurrency: Boolean,
+        autoChunkSize: Boolean,
+        proxyPort: Int
+    ) {
+        val session = source.session
+        val stream = source.stream
         val plan = session.candidatePlan
         val candidates = (listOf(session.primaryUrl) + (plan?.backupUrls ?: session.backupUrls))
             .filter(BtrHttpSafety::isAllowedUpstreamUrl).distinct()
@@ -316,7 +351,7 @@ object BtrChunkEngine {
         if (head) {
             val length = session.totalLength
             if (length >= 0L) {
-                writeHeaders(out, 200, "OK", session.contentType, length, null, true)
+                writeHeaders(out, 200, "OK", session.contentType, length, null, true, source.trace)
                 return
             }
             val result = firstAvailableRoute(source, fallbackCandidates) { url ->
@@ -329,7 +364,7 @@ object BtrChunkEngine {
             val probe = probeMedia(source, fallbackCandidates, BtrRangeRequest.Full, 1, out, headOnly = true)
             if (probe?.transferred == true) return
             if (probe != null && probe.totalLength >= 0L) {
-                writeHeaders(out, 200, "OK", probe.contentType, probe.totalLength, null, true)
+                writeHeaders(out, 200, "OK", probe.contentType, probe.totalLength, null, true, source.trace)
             } else if (!stream.isClosed) {
                 failBeforeResponse(source, out, "head_failed")
             }
@@ -384,9 +419,9 @@ object BtrChunkEngine {
         val resolved = range.resolve(total)
         if (resolved == null) {
             if (!range.isPartial && total == 0L) {
-                writeHeaders(out, 200, "OK", probe.contentType, 0L, null)
+                writeHeaders(out, 200, "OK", probe.contentType, 0L, null, trace = source.trace)
             } else {
-                writeError(out, 416, "Range Not Satisfiable", total)
+                writeError(out, 416, "Range Not Satisfiable", total, source.trace)
             }
             return
         }
@@ -413,12 +448,13 @@ object BtrChunkEngine {
             proxyPort, session.isEpisode, session.isAudio
         )
 
+        source.trace?.route(PlaybackDebugPath.SEGMENTED, host = probe.host.ifEmpty { null })
         val contentRange = if (range.isPartial) "bytes ${resolved.start}-${resolved.end}/$total" else null
         var headersSent = false
         fun beginResponse() {
             if (headersSent) return
             writeHeaders(out, if (range.isPartial) 206 else 200,
-                if (range.isPartial) "Partial Content" else "OK", contentType, resolved.length, contentRange, true)
+                if (range.isPartial) "Partial Content" else "OK", contentType, resolved.length, contentRange, true, source.trace)
             headersSent = true
         }
 
@@ -430,6 +466,7 @@ object BtrChunkEngine {
                 val length = minOf((probeBytes.size - from).toLong(), resolved.length).toInt()
                 beginResponse()
                 out.write(probeBytes, from, length)
+                source.trace?.bodyWritten(length, chunk = true)
                 out.flush()
                 stats.recordChunk(probe.host, length.toLong(), probe.latency)
                 offset += length
@@ -448,6 +485,11 @@ object BtrChunkEngine {
             outcome = TransferOutcome.CANCELLED
             throw error
         } finally {
+            source.trace?.result(when (outcome) {
+                TransferOutcome.COMPLETE -> PlaybackDebugResult.COMPLETE
+                TransferOutcome.CANCELLED -> PlaybackDebugResult.CANCELLED
+                TransferOutcome.FAILED -> PlaybackDebugResult.FAILED
+            })
             stats.finishAndReport(outcome, resolved.length)
         }
     }
@@ -506,7 +548,7 @@ object BtrChunkEngine {
                     val chunk = task.await(source.stream)
                     if (chunk == null) {
                         if (!source.stream.isClosed) {
-                            DebugEventBuffer.record("BTR", "chunk_failed index=$delivered")
+                            DebugEventBuffer.recordLazy("BTR") { "chunk_failed index=$delivered" }
                             val fallback = source.session.safeFallbackUrl
                             if (fallback != null && fallback != source.excludedFallbackUrl && !source.session.isUrlRejected(fallback)) {
                                 BtrSessionManager.recordDirectFallback(source.session.originalUrl)
@@ -516,6 +558,7 @@ object BtrChunkEngine {
                     }
                     if (delivered == 0L) beginResponse()
                     out.write(chunk.bytes)
+                    source.trace?.bodyWritten(chunk.bytes.size, chunk = true)
                     out.flush()
                     stats.recordChunk(chunk.host, chunk.bytes.size.toLong(), chunk.latency)
                     delivered++
@@ -569,7 +612,10 @@ object BtrChunkEngine {
                     val began = System.nanoTime()
                     call.execute().use { response ->
                         val redirected = BtrHttpClient.redirectRequest(current, response)
-                            ?: return block(response, began - redirectNanos)
+                        if (redirected == null) {
+                            source.trace?.upstream(response.code, response.request.url.host)
+                            return block(response, began - redirectNanos)
+                        }
                         val referer = refererFor(source, redirected.url)
                         current = if (redirected.header("Referer") == referer) redirected else {
                             redirected.newBuilder().apply {
@@ -635,9 +681,10 @@ object BtrChunkEngine {
                     ) {
                         // This exact upstream supplied the full representation.
                         writing = true
-                        writeUpstreamResponse(response, out, head = headOnly)
+                        source.trace?.route(PlaybackDebugPath.PASSTHROUGH, response.code, host)
+                        writeUpstreamResponse(response, out, head = headOnly, trace = source.trace)
                         markHealthy(url)
-                        DebugEventBuffer.record("BTR", "non_range_passthrough host=$host")
+                        DebugEventBuffer.recordLazy("BTR") { "non_range_passthrough host=$host" }
                         return@firstAvailableRoute Probe(transferred = true)
                     }
                     if (response.code == 416) {
@@ -693,7 +740,7 @@ object BtrChunkEngine {
                     val length = BtrHttpSafety.parseUnsatisfiedLength(contentRange)
                     if (range.isPartial && length != null && range.resolve(length) == null) {
                         writing = true
-                        writeError(out, 416, "Range Not Satisfiable", length)
+                        writeError(out, 416, "Range Not Satisfiable", length, source.trace)
                         return@execute PipeResult.COMPLETE
                     }
                 }
@@ -716,12 +763,14 @@ object BtrChunkEngine {
                     return@execute PipeResult.FAILED_BEFORE_RESPONSE
                 }
                 writing = true
-                writeUpstreamResponse(response, out, head)
+                source.trace?.route(PlaybackDebugPath.DIRECT, response.code, response.request.url.host)
+                writeUpstreamResponse(response, out, head, source.trace)
                 markHealthy(url)
                 PipeResult.COMPLETE
             }
         } catch (error: IOException) {
             if (writing) {
+                source.trace?.result(writeFailure(error, source.stream))
                 PipeResult.FAILED_AFTER_RESPONSE
             } else {
                 handleNetworkError(source, url, error)
@@ -730,14 +779,14 @@ object BtrChunkEngine {
         }
     }
 
-    private fun writeUpstreamResponse(response: Response, out: OutputStream, head: Boolean) {
+    private fun writeUpstreamResponse(response: Response, out: OutputStream, head: Boolean, trace: BtrRequestTrace?) {
         val range = BtrHttpSafety.parseContentRange(response.header("Content-Range"))
         val length = range?.let { it.end - it.start + 1L }
             ?: response.header("Content-Length")?.toLongOrNull()?.takeIf { it >= 0L }
             ?: -1L
         writeHeaders(out, response.code, if (response.code == 206) "Partial Content" else "OK",
             response.header("Content-Type"), length, response.header("Content-Range"),
-            range != null || response.header("Accept-Ranges").equals("bytes", ignoreCase = true))
+            range != null || response.header("Accept-Ranges").equals("bytes", ignoreCase = true), trace)
         if (head) return
 
         val input = response.body?.byteStream() ?: throw EOFException("Missing upstream body")
@@ -748,6 +797,7 @@ object BtrChunkEngine {
             val read = input.read(buffer, 0, limit)
             if (read < 0) break
             out.write(buffer, 0, read)
+            trace?.bodyWritten(read)
             written += read
         }
         if (length >= 0L && written != length) throw EOFException("Truncated upstream body")
@@ -847,7 +897,7 @@ object BtrChunkEngine {
                         source.session.routeMetrics.record(url, buffer.bytes.size - prefix, elapsed)
                         markHealthy(url)
                         if (url == fallback) source.session.armDirectFallback()
-                        if (prefix > 0) DebugEventBuffer.record("BTR", "chunk_resumed saved_bytes=$prefix")
+                        if (prefix > 0) source.trace?.resumed()
                         DownloadedChunk(buffer.bytes, response.request.url.host, TimeUnit.NANOSECONDS.toMillis(elapsed))
                     }
                     if (!restartWhole || resumeOnly) return result
@@ -856,7 +906,7 @@ object BtrChunkEngine {
                     if (readingBody && !source.stream.isClosed) {
                         if (buffer.resumeTag() != null) {
                             interruptedRoute = url
-                            DebugEventBuffer.record("BTR", "chunk_body_interrupted host=${extractHostname(url)}")
+                            source.trace?.interrupted()
                         } else {
                             interruptedRoute = null
                             rejectUrl(source, url, "chunk_body_interrupted")
@@ -982,7 +1032,7 @@ object BtrChunkEngine {
         if (source.stream.isClosed) return
         source.recordFailure(failure)
         source.session.rejectUrl(url)
-        DebugEventBuffer.record("BTR", "$reason host=${extractHostname(url)}")
+        DebugEventBuffer.recordLazy("BTR") { "$reason host=${extractHostname(url)}" }
     }
 
     private fun handleStatus(source: SourceRequest, url: String, response: Response) {
@@ -1066,7 +1116,8 @@ object BtrChunkEngine {
         contentType: String?,
         length: Long,
         contentRange: String?,
-        acceptRanges: Boolean = false
+        acceptRanges: Boolean = false,
+        trace: BtrRequestTrace? = null
     ) {
         val headers = buildString {
             append("HTTP/1.1 $code $reason\r\n")
@@ -1078,10 +1129,13 @@ object BtrChunkEngine {
         }
         out.write(headers.toByteArray(Charsets.US_ASCII))
         out.flush()
+        trace?.response(code)
     }
 
-    private fun writeError(out: OutputStream, code: Int, reason: String, length: Long = -1L) =
-        writeHeaders(out, code, reason, null, 0L, if (code == 416 && length >= 0L) "bytes */$length" else null)
+    private fun writeError(
+        out: OutputStream, code: Int, reason: String, length: Long = -1L, trace: BtrRequestTrace? = null
+    ) = writeHeaders(out, code, reason, null, 0L,
+        if (code == 416 && length >= 0L) "bytes */$length" else null, trace = trace)
 
     private fun reportFailover(
         badHost: String,

@@ -14,6 +14,9 @@ import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
 import io.github.jh_mmm.biliaccelerator.core.IpcSecurity
 import io.github.jh_mmm.biliaccelerator.core.DebugEvent
 import io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer
+import io.github.jh_mmm.biliaccelerator.core.DebugHostBatch
+import io.github.jh_mmm.biliaccelerator.core.DebugHostQueue
+import io.github.jh_mmm.biliaccelerator.core.DebugSendOutcome
 import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.provider.StatsProvider
 import io.github.jh_mmm.biliaccelerator.receiver.StatsReceiver
@@ -57,9 +60,12 @@ object RemoteClient {
     private var pendingFlushFuture: ScheduledFuture<*>? = null
     private val flushLock = Any()
     private val lastBroadcastTime = AtomicLong(0L)
-    private val pendingDebug = ArrayDeque<DebugEvent>()
+    private val pendingDebug = DebugHostQueue()
+    private val debugScheduler = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "RemoteClient-DebugWorker").apply { isDaemon = true }
+    }
     private var debugFlushScheduled = false
-    private const val MAX_PENDING_DEBUG = 200
+    private const val DEBUG_FLUSH_INTERVAL_MS = 750L
 
     @Volatile
     private var appContext: Context? = null
@@ -324,62 +330,68 @@ object RemoteClient {
 
     private fun applyDebugLogging(enabled: Boolean) {
         DebugEventBuffer.setEnabled(enabled)
-        if (!enabled) synchronized(pendingDebug) { pendingDebug.clear() }
+        if (!enabled) synchronized(pendingDebug) {
+            if (!DebugEventBuffer.isEnabled) pendingDebug.reset()
+        }
     }
 
     private fun queueDebugEvent(event: DebugEvent) {
         synchronized(pendingDebug) {
-            if (!DebugEventBuffer.isEnabled) return
-            if (pendingDebug.size >= MAX_PENDING_DEBUG) pendingDebug.removeFirst()
-            pendingDebug.addLast(event)
+            if (!DebugEventBuffer.isCurrentCapture(event.captureId)) return
+            pendingDebug.offer(event)
             if (!debugFlushScheduled) {
                 debugFlushScheduled = true
-                reportScheduler.schedule(::flushDebugEvents, FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                debugScheduler.schedule(::flushDebugEvents, DEBUG_FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
             }
         }
     }
 
     private fun flushDebugEvents() {
         val batch = synchronized(pendingDebug) {
-            if (!DebugEventBuffer.isEnabled) pendingDebug.clear()
-            val count = minOf(pendingDebug.size, DebugEventBuffer.IPC_BATCH_SIZE)
-            List(count) { pendingDebug.removeFirst() }
+            if (!DebugEventBuffer.isEnabled) pendingDebug.reset()
+            pendingDebug.batch(DebugEventBuffer.IPC_BATCH_SIZE)
         }
         try {
             val context = appContext ?: return
-            if (batch.isEmpty() || !DebugEventBuffer.isEnabled) return
-            val json = DebugEventBuffer.encodeHostEvents(batch)
-            val process = resolveProcessName(context)
-            val delivered = runCatching {
-                val extras = Bundle().apply {
-                    putString(StatsProvider.EXTRA_DEBUG_EVENTS, json)
-                    putString(StatsProvider.EXTRA_CLIENT_PROCESS, process)
-                }
-                context.contentResolver.call(
-                    StatsProvider.CONTENT_URI, StatsProvider.METHOD_RECORD_DEBUG_EVENTS, null, extras
-                )?.getBoolean(StatsProvider.EXTRA_SUCCESS) == true
-            }.getOrDefault(false)
-            if (!delivered) {
-                runCatching {
-                    val intent = Intent(StatsReceiver.ACTION_RECORD_DEBUG_EVENTS).apply {
-                        setPackage(BiliAcceleratorCore.MODULE_PACKAGE)
-                        addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
-                        putExtra(StatsProvider.EXTRA_DEBUG_EVENTS, json)
-                        putExtra(StatsReceiver.EXTRA_CLIENT_PROCESS, process)
-                        putExtra(StatsReceiver.EXTRA_AUTH_TOKEN, broadcastAuthToken(context))
-                    }
-                    context.sendBroadcast(intent)
-                }
+            if (batch == null || !DebugEventBuffer.isCurrentCapture(batch.captureId)) return
+            val outcome = sendDebugBatch(context, batch)
+            synchronized(pendingDebug) {
+                if (DebugEventBuffer.isCurrentCapture(batch.captureId)) pendingDebug.sent(batch, outcome)
             }
         } finally {
             synchronized(pendingDebug) {
-                if (pendingDebug.isEmpty()) {
-                    debugFlushScheduled = false
-                } else {
-                    reportScheduler.schedule(::flushDebugEvents, FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                debugFlushScheduled = pendingDebug.hasEvents
+                if (debugFlushScheduled) {
+                    debugScheduler.schedule(::flushDebugEvents, DEBUG_FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
                 }
             }
         }
+    }
+
+    private fun sendDebugBatch(context: Context, batch: DebugHostBatch): DebugSendOutcome {
+        val json = DebugEventBuffer.encodeHostEvents(batch)
+        val process = resolveProcessName(context)
+        val response = runCatching {
+            val extras = Bundle().apply {
+                putString(StatsProvider.EXTRA_DEBUG_EVENTS, json)
+                putString(StatsProvider.EXTRA_CLIENT_PROCESS, process)
+            }
+            context.contentResolver.call(StatsProvider.CONTENT_URI, StatsProvider.METHOD_RECORD_DEBUG_EVENTS, null, extras)
+        }.getOrNull()
+        if (response?.getBoolean(StatsProvider.EXTRA_SUCCESS) == true) return DebugSendOutcome.ACCEPTED
+        if (response?.containsKey(StatsProvider.EXTRA_DEBUG_RESULT) == true) return DebugSendOutcome.REJECTED
+        if (!DebugEventBuffer.isCurrentCapture(batch.captureId)) return DebugSendOutcome.FAILED
+        return runCatching {
+            val intent = Intent(StatsReceiver.ACTION_RECORD_DEBUG_EVENTS).apply {
+                setPackage(BiliAcceleratorCore.MODULE_PACKAGE)
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                putExtra(StatsProvider.EXTRA_DEBUG_EVENTS, json)
+                putExtra(StatsProvider.EXTRA_CLIENT_PROCESS, process)
+                putExtra(StatsReceiver.EXTRA_AUTH_TOKEN, broadcastAuthToken(context))
+            }
+            context.sendBroadcast(intent)
+            DebugSendOutcome.BROADCAST_SUBMITTED
+        }.getOrDefault(DebugSendOutcome.FAILED)
     }
 
     fun notifyRewrite(result: RewriteResult) {

@@ -363,7 +363,7 @@ object StatsManager {
             DebugEventBuffer.record("HEARTBEAT", "first current-process heartbeat from request batch")
         }
         lastHeartbeat.set(System.currentTimeMillis())
-        DebugEventBuffer.record("BATCH", "received results=${results.size} accepted=${results.take(MAX_BATCH_SIZE).size}")
+        DebugEventBuffer.recordLazy("BATCH") { "received results=${results.size} accepted=${minOf(results.size, MAX_BATCH_SIZE)}" }
         for (result in results.take(MAX_BATCH_SIZE)) {
             try {
                 recordSingleInternal(result)

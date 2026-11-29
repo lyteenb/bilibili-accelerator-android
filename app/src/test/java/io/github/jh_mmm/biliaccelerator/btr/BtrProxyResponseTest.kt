@@ -2,6 +2,9 @@ package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
 import io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugPath
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugResult
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugStage
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -34,6 +37,85 @@ import java.util.concurrent.TimeUnit
 class BtrProxyResponseTest {
     private val primary = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/20/test.m4s"
     private val backup = primary.replace("mirrorali", "mirrorcos")
+
+    @Test
+    fun playbackDiagnosticsCorrelateAuthFallbackAndPassthrough() {
+        val previous = DebugEventBuffer.isEnabled
+        DebugEventBuffer.setEnabled(true)
+        try {
+            val primary = primary.replace("test.m4s", "diagnostics.m4s")
+            val backup = primary.replace("mirrorali", "mirrorcos")
+            val media = session(primary, listOf(backup))
+
+            run(media, "bytes=0-0", responder = {
+                if (it.url.toString() == primary) response(it, 403) else rangedResponse(it, byteArrayOf(1))
+            })
+            val trace = DebugEventBuffer.snapshot().events.mapNotNull { it.playback }
+                .filter { it.playbackId == media.diagnosticPlaybackId() }
+            assertEquals(1, trace.map { it.requestId }.distinct().size)
+            assertEquals(listOf(403, 206), trace.filter { it.stage == PlaybackDebugStage.UPSTREAM }.map { it.status })
+            assertEquals(1L, trace.single { it.stage == PlaybackDebugStage.FIRST_BODY }.bytes)
+            val end = trace.single { it.stage == PlaybackDebugStage.END }
+            assertEquals(PlaybackDebugResult.COMPLETE, end.result)
+            assertEquals(206, end.status)
+            assertFalse(DebugEventBuffer.snapshot().events.any { it.playback?.line()?.contains(media.sessionId) == true })
+
+            val direct = session(primary.replace("diagnostics", "passthrough"), maxNodes = 1)
+            run(direct, "bytes=0-0", responder = { response(it, 200, byteArrayOf(1, 2), contentLength = 2) })
+            run(direct, head = true, responder = { response(it, 200, contentLength = 2) })
+            val directTraces = DebugEventBuffer.snapshot().events.mapNotNull { it.playback }
+                .filter { it.playbackId == direct.diagnosticPlaybackId() }.groupBy { it.requestId }.values.toList()
+            assertEquals(2, directTraces.size)
+            assertEquals(PlaybackDebugPath.PASSTHROUGH, directTraces[0].single { it.stage == PlaybackDebugStage.END }.path)
+            assertEquals(2L, directTraces[0].single { it.stage == PlaybackDebugStage.END }.bytes)
+            assertEquals(0L, directTraces[1].single { it.stage == PlaybackDebugStage.END }.bytes)
+            assertFalse(directTraces[1].any { it.stage == PlaybackDebugStage.FIRST_BODY })
+        } finally {
+            DebugEventBuffer.setEnabled(previous)
+        }
+    }
+
+    @Test
+    fun playbackDiagnosticsReportExhaustedCandidatesAndCancelledRequests() {
+        val previous = DebugEventBuffer.isEnabled
+        DebugEventBuffer.setEnabled(true)
+        try {
+            val denied = session(primary.replace("test.m4s", "log-denied.m4s"), maxNodes = 1)
+            assertEquals("HTTP/1.1 502 Bad Gateway", run(denied, responder = { response(it, 403) }).status)
+
+            val cancelled = session(primary.replace("test.m4s", "log-cancel.m4s"), maxNodes = 1)
+            BtrCallRegistry().open(cancelled.sessionId).use { stream ->
+                stream.close()
+                BtrChunkEngine.pipeStream(
+                    cancelled, BtrRangeRequest.Full, false, ByteArrayOutputStream(), stream,
+                    3, 128, false, false, 12345, null, null
+                ) { _, _ -> error("A cancelled request must not contact the upstream") }
+            }
+            val disconnected = session(primary.replace("test.m4s", "log-closed.m4s"), maxNodes = 1)
+            val closedOutput = object : OutputStream() {
+                override fun write(value: Int) {
+                    throw BtrDownstreamWriteException(EOFException("fixture downstream disconnected"))
+                }
+            }
+            BtrCallRegistry().open(disconnected.sessionId).use { stream ->
+                val error = runCatching {
+                    BtrChunkEngine.pipeStream(
+                        disconnected, BtrRangeRequest.Full, false, closedOutput, stream,
+                        3, 128, false, false, 12345, null, null
+                    ) { _, request -> FakeCall(request) { rangedResponse(it, byteArrayOf(1)) } }
+                }.exceptionOrNull()
+                assertTrue(error is BtrDownstreamWriteException)
+            }
+            val ends = DebugEventBuffer.snapshot().events.mapNotNull { it.playback }
+                .filter { it.stage == PlaybackDebugStage.END }.associateBy { it.playbackId }
+            assertEquals(502, ends.getValue(denied.diagnosticPlaybackId()).status)
+            assertEquals(PlaybackDebugResult.FAILED, ends.getValue(denied.diagnosticPlaybackId()).result)
+            assertEquals(PlaybackDebugResult.CANCELLED, ends.getValue(cancelled.diagnosticPlaybackId()).result)
+            assertEquals(PlaybackDebugResult.DOWNSTREAM_CLOSED, ends.getValue(disconnected.diagnosticPlaybackId()).result)
+        } finally {
+            DebugEventBuffer.setEnabled(previous)
+        }
+    }
 
     @Test
     fun normalSingleByteSuffixAndUnsatisfiableRangesHaveAccurateHeadersAndPayloads() {

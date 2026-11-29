@@ -31,6 +31,13 @@ data class BtrMediaSession(
     @Volatile var totalLength: Long = -1L,
     @Volatile var contentType: String? = null
 ) {
+    @Volatile private var playbackDiagnosticId: String? = null
+
+    internal fun diagnosticPlaybackId(): String = playbackDiagnosticId ?: synchronized(this) {
+        playbackDiagnosticId ?: UUID.randomUUID().toString().replace("-", "").take(12)
+            .also { playbackDiagnosticId = it }
+    }
+
     internal val safeFallbackUrl = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl)
     internal val isNativeAppStream = sequenceOf(originalUrl, primaryUrl).any { url ->
         BiliAcceleratorCore.unwrapRelayUrl(url)?.toHttpUrlOrNull()?.let(BtrHttpSafety::isNativeAppUrl) == true

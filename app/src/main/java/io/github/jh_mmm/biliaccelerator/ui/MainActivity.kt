@@ -330,7 +330,7 @@ class MainActivity : ComponentActivity() {
                     val file = DebugReportExporter.writeCacheFile(this@MainActivity, fileName, report)
                     DebugEventBuffer.record(
                         "EXPORT",
-                        "detailed debug report ready name=$fileName bytes=${report.toByteArray(Charsets.UTF_8).size}"
+                        "detailed debug report ready name=$fileName bytes=${file.length()}"
                     )
                     file
                 }

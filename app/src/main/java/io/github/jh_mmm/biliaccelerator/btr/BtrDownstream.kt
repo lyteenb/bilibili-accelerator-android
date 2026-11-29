@@ -1,7 +1,10 @@
 package io.github.jh_mmm.biliaccelerator.btr
 
+import java.io.IOException
 import java.io.OutputStream
 import java.net.Socket
+
+internal class BtrDownstreamWriteException(cause: IOException) : IOException(cause)
 
 /** An absolute deadline for headers, then a separate deadline for each blocking write. */
 internal class BtrDownstream(
@@ -39,6 +42,8 @@ internal class BtrDownstream(
         synchronized(this) { deadline = clock() + timeoutNanos }
         try {
             action()
+        } catch (error: IOException) {
+            throw BtrDownstreamWriteException(error)
         } finally {
             synchronized(this) { deadline = null }
         }

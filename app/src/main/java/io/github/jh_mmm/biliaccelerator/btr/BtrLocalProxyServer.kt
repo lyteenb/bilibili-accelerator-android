@@ -146,7 +146,9 @@ object BtrLocalProxyServer {
             val head = request.method == "HEAD"
             val range = if (head) BtrRangeRequest.Full else BtrRangeRequest.parse(request.headers["range"])
             if (range == null) {
-                sendError(output, 416, "Range Not Satisfiable", session.totalLength)
+                val trace = BtrRequestTrace.start(session, head, partial = true)
+                if (sendError(output, 416, "Range Not Satisfiable", session.totalLength)) trace?.response(416)
+                trace?.finish()
                 return
             }
             val stream = openStream(proxy, socket, sessionId) ?: return
@@ -173,11 +175,10 @@ object BtrLocalProxyServer {
     private fun isUpstreamHeader(value: String): Boolean =
         value.isNotBlank() && value.all { it in ' '..'~' || it == '\t' }
 
-    private fun sendError(out: OutputStream, code: Int, message: String, length: Long = -1L) {
+    private fun sendError(out: OutputStream, code: Int, message: String, length: Long = -1L): Boolean =
         runCatching {
             val contentRange = if (code == 416 && length >= 0L) "Content-Range: bytes */$length\r\n" else ""
             out.write("HTTP/1.1 $code $message\r\n${contentRange}Content-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
             out.flush()
-        }
-    }
+        }.isSuccess
 }

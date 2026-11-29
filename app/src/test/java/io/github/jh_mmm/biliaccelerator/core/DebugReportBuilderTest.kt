@@ -152,6 +152,30 @@ class DebugReportBuilderTest {
         assertTrue(report.contains("player_segment = IjkMediaAsset Builder (6 hooks)"))
         assertTrue(report.contains("【运行时事件时间线】 count=1 dropped=3"))
         assertTrue(report.contains("[ROUTE] changed=false reason=live-ok"))
+
+        val playback = PlaybackDebugEvent("123456789abc", 1L, PlaybackDebugStage.REQUEST, PlaybackDebugPath.RANGE)
+        val source = "tv.danmaku.bili:player"
+        val tracked = DebugEventSnapshot(
+            events = listOf(
+                DebugEvent(now - 4, "HOST/BTR", "", playback, source),
+                DebugEvent(now - 3, "HOST/BTR", "", playback.copy(stage = PlaybackDebugStage.UPSTREAM,
+                    status = 403, host = "a.bilivideo.com", count = 1), source),
+                DebugEvent(now - 2, "HOST/BTR", "", playback.copy(stage = PlaybackDebugStage.UPSTREAM,
+                    status = 206, host = "b.bilivideo.com", count = 2), source),
+                DebugEvent(now - 1, "HOST/BTR", "", playback.copy(stage = PlaybackDebugStage.END,
+                    status = 206, result = PlaybackDebugResult.COMPLETE, bytes = 8), source),
+                DebugEvent(now, "HOST/BTR", "", playback.copy(requestId = 2), source)
+            ),
+            droppedCount = 2,
+            transport = listOf(DebugTransportSummary(source, now, 3, 4, 5, 6, 7))
+        )
+        val playbackReport = DebugReportBuilder.build(snapshot, config, environment, tracked)
+        assertTrue(playbackReport.contains("upstream=403@a.bilivideo.com×1 → 206@b.bilivideo.com×2"))
+        assertTrue(playbackReport.contains("bytes=8 downstream=206 result=COMPLETE"))
+        assertTrue(playbackReport.contains("result=PENDING_OR_MISSING"))
+        assertTrue(playbackReport.contains("report_evicted=2"))
+        assertTrue(playbackReport.contains("host_overflow=3 provider_rejected=4"))
+        assertTrue(playbackReport.contains("broadcast_submitted=5 broadcast_received=6"))
     }
 
     @Test
