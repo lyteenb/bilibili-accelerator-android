@@ -4,10 +4,12 @@ import android.os.Build
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
@@ -22,9 +24,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,18 +53,35 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import io.github.jh_mmm.biliaccelerator.ui.theme.LocalReducedMotion
 import io.github.jh_mmm.biliaccelerator.ui.theme.LocalUiStyle
 import io.github.jh_mmm.biliaccelerator.ui.theme.UiStyle
 import io.github.jh_mmm.biliaccelerator.ui.theme.isAcceleratorDarkTheme
@@ -296,6 +317,8 @@ fun MiuixSlider(
     showKeyPoints: Boolean = false,
     keyPoints: List<Float>? = null,
     magnetThreshold: Float = 0.035f,
+    accessibilityTitle: String? = null,
+    accessibilityValue: String? = null,
 ) {
     require(steps >= 0) { "steps should be >= 0" }
     require(valueRange.start < valueRange.endInclusive) { "valueRange start should be less than end" }
@@ -310,13 +333,16 @@ fun MiuixSlider(
     var isDragging by remember { mutableStateOf(false) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
     var layoutWidth by remember { mutableIntStateOf(0) }
-    var layoutHeight by remember { mutableIntStateOf(0) }
+    val thumbRadiusPx = with(LocalDensity.current) { height.toPx() / 2f }
+    val reducedMotion = LocalReducedMotion.current
 
     val coercedValue = value.coerceIn(valueRange.start, valueRange.endInclusive)
 
     // Spring physics: dampening 0.90f / stiffness 1755f during drag for 120Hz tracking, dampening 0.96f / stiffness 322f on release
-    val progressSpring: AnimationSpec<Float> = remember(isDragging) {
-        if (isDragging) {
+    val progressSpring: AnimationSpec<Float> = remember(isDragging, reducedMotion) {
+        if (reducedMotion) {
+            snap()
+        } else if (isDragging) {
             spring<Float>(dampingRatio = 0.90f, stiffness = 1755f)
         } else {
             spring<Float>(dampingRatio = 0.96f, stiffness = 322f)
@@ -331,15 +357,15 @@ fun MiuixSlider(
     // Thumb bounce scale animation (HyperOS / MIUI elastic touch feedback)
     val isActive = isPressed || isDragging
     val thumbScale by animateFloatAsState(
-        targetValue = if (isActive) 1.15f else 1.0f,
-        animationSpec = spring<Float>(dampingRatio = 0.6f, stiffness = 987f),
+        targetValue = if (isActive && !reducedMotion) 1.15f else 1.0f,
+        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.6f, stiffness = 987f),
         label = "MiuixSliderThumbScale"
     )
 
     // Subtle track background darkening on press/drag
     val backgroundOverlayAlpha by animateFloatAsState(
         targetValue = if (isActive) 0.045f else 0f,
-        animationSpec = tween(150),
+        animationSpec = if (reducedMotion) snap() else tween(150),
         label = "MiuixSliderOverlayAlpha"
     )
 
@@ -422,6 +448,16 @@ fun MiuixSlider(
         lastHapticValue = newValue
     }
 
+    fun commitValue(target: Float): Boolean {
+        if (!target.isFinite()) return false
+        val fraction = (target - valueRange.start) / (valueRange.endInclusive - valueRange.start)
+        val next = resolveValue(fraction)
+        if (next == coercedValue) return false
+        onValueChangeState(next)
+        onValueChangeFinishedState?.invoke()
+        return true
+    }
+
     // Theming colors
     val activeColor = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
     val trackBgColor = if (isDark) {
@@ -435,18 +471,32 @@ fun MiuixSlider(
 
     Box(
         modifier = modifier
-            .height(height)
+            .heightIn(min = maxOf(height, 48.dp))
             .fillMaxWidth()
-            .onSizeChanged {
-                layoutWidth = it.width
-                layoutHeight = it.height
+            .onSizeChanged { layoutWidth = it.width }
+            .semantics {
+                accessibilityTitle?.let { contentDescription = it }
+                accessibilityValue?.let { stateDescription = it }
+                progressBarRangeInfo = ProgressBarRangeInfo(coercedValue, valueRange, steps)
+                if (enabled) setProgress { commitValue(it) } else disabled()
             }
             .then(
                 if (enabled) {
                     Modifier
-                        .pointerInput(valueRange, steps, keyPoints) {
+                        .onKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                            val direction = when (event.key) {
+                                Key.DirectionLeft, Key.DirectionDown -> -1
+                                Key.DirectionRight, Key.DirectionUp -> 1
+                                else -> return@onKeyEvent false
+                            }
+                            val step = (valueRange.endInclusive - valueRange.start) / if (steps > 0) steps + 1 else 20
+                            commitValue(coercedValue + direction * step)
+                        }
+                        .focusable()
+                        .pointerInput(valueRange, steps, keyPoints, thumbRadiusPx) {
                             detectTapGestures { offset ->
-                                val thumbRadius = layoutHeight / 2f
+                                val thumbRadius = thumbRadiusPx
                                 val availableWidth = (layoutWidth - 2f * thumbRadius).coerceAtLeast(1f)
                                 val fraction = ((offset.x - thumbRadius) / availableWidth).coerceIn(0f, 1f)
                                 val newValue = resolveValue(fraction)
@@ -460,7 +510,7 @@ fun MiuixSlider(
                             interactionSource = interactionSource,
                             state = rememberDraggableState { delta ->
                                 dragOffset += delta
-                                val thumbRadius = layoutHeight / 2f
+                                val thumbRadius = thumbRadiusPx
                                 val availableWidth = (layoutWidth - 2f * thumbRadius).coerceAtLeast(1f)
                                 val fraction = ((dragOffset - thumbRadius) / availableWidth).coerceIn(0f, 1f)
                                 val newValue = resolveValue(fraction)
@@ -470,7 +520,7 @@ fun MiuixSlider(
                             onDragStarted = { offset ->
                                 isDragging = true
                                 dragOffset = offset.x
-                                val thumbRadius = layoutHeight / 2f
+                                val thumbRadius = thumbRadiusPx
                                 val availableWidth = (layoutWidth - 2f * thumbRadius).coerceAtLeast(1f)
                                 val fraction = ((offset.x - thumbRadius) / availableWidth).coerceIn(0f, 1f)
                                 val newValue = resolveValue(fraction)
@@ -485,17 +535,18 @@ fun MiuixSlider(
                 } else {
                     Modifier
                 }
-            )
-            .clip(CircleShape)
-            .drawBehind {
-                drawRect(trackBgColor)
-                if (backgroundOverlayAlpha > 0f) {
-                    drawRect(Color.Black, alpha = backgroundOverlayAlpha)
-                }
-            },
-        contentAlignment = Alignment.CenterStart
+            ),
+        contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxWidth().height(height)) {
+        Canvas(
+            modifier = Modifier.fillMaxWidth().height(height).clip(CircleShape).drawBehind {
+                val corner = CornerRadius(size.height / 2f)
+                drawRoundRect(trackBgColor, cornerRadius = corner)
+                if (backgroundOverlayAlpha > 0f) {
+                    drawRoundRect(Color.Black, cornerRadius = corner, alpha = backgroundOverlayAlpha)
+                }
+            }
+        ) {
             val barWidth = size.width
             val barHeight = size.height
             val thumbRadius = barHeight / 2f
@@ -615,6 +666,10 @@ fun PreferenceSliderItem(
 
             Text(
                 text = valueLabel,
+                modifier = Modifier.widthIn(max = 112.dp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
@@ -632,6 +687,8 @@ fun PreferenceSliderItem(
             showKeyPoints = showKeyPoints,
             keyPoints = keyPoints,
             onValueChangeFinished = onValueChangeFinished,
+            accessibilityTitle = title,
+            accessibilityValue = valueLabel,
             modifier = Modifier.fillMaxWidth()
         )
     }

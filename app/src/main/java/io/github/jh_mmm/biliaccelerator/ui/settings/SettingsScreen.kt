@@ -2,6 +2,8 @@ package io.github.jh_mmm.biliaccelerator.ui.settings
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,12 +14,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -44,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -70,6 +76,7 @@ import io.github.jh_mmm.biliaccelerator.ui.components.PreferenceGroupCard
 import io.github.jh_mmm.biliaccelerator.ui.components.PreferenceGroupTitle
 import io.github.jh_mmm.biliaccelerator.ui.components.PreferenceSliderItem
 import io.github.jh_mmm.biliaccelerator.ui.components.PreferenceSwitchItem
+import io.github.jh_mmm.biliaccelerator.ui.theme.LocalReducedMotion
 import io.github.jh_mmm.biliaccelerator.ui.theme.TagPcdn
 import io.github.jh_mmm.biliaccelerator.ui.theme.UiPreferences
 import io.github.jh_mmm.biliaccelerator.ui.theme.UiStyle
@@ -240,6 +247,7 @@ fun SettingsScreen(
 
     Crossfade(
         targetState = currentSubPage,
+        animationSpec = if (LocalReducedMotion.current) snap() else tween(),
         label = "settings_subpage_crossfade"
     ) { subPage ->
         when (subPage) {
@@ -608,15 +616,19 @@ fun SettingsScreen(
 
                                 PreferenceDivider()
 
-                                // 1. BTR 并发线程数 - 滑块调节
-                                val concurrencyDesc = when (config.btrConcurrency) {
+                                val slidersEnabled = config.enabled && config.enableBtr
+                                // Local previews are committed only when the slider interaction finishes.
+                                var previewConcurrency by remember(config.btrConcurrency, slidersEnabled) {
+                                    mutableIntStateOf(config.btrConcurrency.coerceIn(2, 16))
+                                }
+                                val concurrencyDesc = when (previewConcurrency) {
                                     2 -> "2 线程"
                                     4 -> "4 线程"
                                     6 -> "6 线程"
                                     8 -> "8 线程"
                                     12 -> "12 线程"
                                     16 -> "16 线程"
-                                    else -> "${config.btrConcurrency} 线程"
+                                    else -> "$previewConcurrency 线程"
                                 }
                                 val concurrencySummary = if (config.btrAutoConcurrency) {
                                     "基准设置: $concurrencyDesc，冲刺窗口按节点类型与预取预算调整"
@@ -627,46 +639,48 @@ fun SettingsScreen(
                                 PreferenceSliderItem(
                                     title = "BTR 并发线程数",
                                     summary = concurrencySummary,
-                                    value = config.btrConcurrency.coerceIn(2, 16).toFloat(),
-                                    onValueChange = { newVal ->
-                                        val rounded = newVal.roundToInt()
-                                        if (rounded != config.btrConcurrency) {
-                                            onConfigChange(config.copy(btrConcurrency = rounded))
+                                    value = previewConcurrency.toFloat(),
+                                    onValueChange = { previewConcurrency = it.roundToInt() },
+                                    onValueChangeFinished = {
+                                        if (previewConcurrency != config.btrConcurrency) {
+                                            onConfigChange(config.copy(btrConcurrency = previewConcurrency))
                                         }
                                     },
                                     valueRange = 2f..16f,
                                     steps = 13,
                                     showKeyPoints = true,
                                     keyPoints = listOf(2f, 4f, 6f, 8f, 12f, 16f),
-                                    valueLabel = "${config.btrConcurrency} 线程",
-                                    enabled = config.enabled && config.enableBtr
+                                    valueLabel = "$previewConcurrency 线程",
+                                    enabled = slidersEnabled
                                 )
 
                                 PreferenceDivider()
 
-                                // 2. 并发 CDN 节点池 - 滑块调节
-                                val poolSummary = if (config.btrCdnPoolSize == 1) {
+                                var previewPool by remember(config.btrCdnPoolSize, slidersEnabled) {
+                                    mutableIntStateOf(config.btrCdnPoolSize.coerceIn(1, 32))
+                                }
+                                val poolSummary = if (previewPool == 1) {
                                     "包含主节点。单源 UPOS 交给播放器直连"
                                 } else {
-                                    "最多 ${config.btrCdnPoolSize} 个节点，包含主节点"
+                                    "最多 $previewPool 个节点，包含主节点"
                                 }
 
                                 PreferenceSliderItem(
                                     title = "并发 CDN 节点池",
                                     summary = poolSummary,
-                                    value = config.btrCdnPoolSize.coerceIn(1, 32).toFloat(),
-                                    onValueChange = { newVal ->
-                                        val rounded = newVal.roundToInt()
-                                        if (rounded != config.btrCdnPoolSize) {
-                                            onConfigChange(config.copy(btrCdnPoolSize = rounded))
+                                    value = previewPool.toFloat(),
+                                    onValueChange = { previewPool = it.roundToInt() },
+                                    onValueChangeFinished = {
+                                        if (previewPool != config.btrCdnPoolSize) {
+                                            onConfigChange(config.copy(btrCdnPoolSize = previewPool))
                                         }
                                     },
                                     valueRange = 1f..32f,
                                     steps = 30,
                                     showKeyPoints = true,
                                     keyPoints = listOf(1f, 4f, 8f, 16f, 24f, 32f),
-                                    valueLabel = "${config.btrCdnPoolSize} 个节点",
-                                    enabled = config.enabled && config.enableBtr
+                                    valueLabel = "$previewPool 个节点",
+                                    enabled = slidersEnabled
                                 )
 
                                 PreferenceDivider()
@@ -696,14 +710,21 @@ fun SettingsScreen(
                                 PreferenceDivider()
 
                                 // 3. 基准分片大小 - 滑块调节
-                                val chunkOptions = listOf(256, 512, 1024, 2048)
-                                val currentChunkIndex = chunkOptions.indexOf(config.btrChunkSizeKb).let { if (it >= 0) it else 1 }
-                                val chunkSizeDesc = when (config.btrChunkSizeKb) {
+                                val chunkOptions = remember { listOf(256, 512, 1024, 2048) }
+                                val savedChunkIndex = chunkOptions.indexOf(config.btrChunkSizeKb)
+                                val initialChunkIndex = savedChunkIndex.takeIf { it >= 0 } ?: 1
+                                var previewChunkIndex by remember(config.btrChunkSizeKb, slidersEnabled) {
+                                    mutableIntStateOf(initialChunkIndex)
+                                }
+                                val previewChunkSize = if (savedChunkIndex < 0 && previewChunkIndex == initialChunkIndex) {
+                                    config.btrChunkSizeKb
+                                } else chunkOptions[previewChunkIndex]
+                                val chunkSizeDesc = when (previewChunkSize) {
                                     256 -> "256 KB"
                                     512 -> "512 KB (标准均衡推荐)"
                                     1024 -> "1024 KB"
                                     2048 -> "2048 KB"
-                                    else -> "${config.btrChunkSizeKb} KB"
+                                    else -> "$previewChunkSize KB"
                                 }
                                 val chunkSizeSummary = if (config.btrAutoChunkSize) {
                                     "基准: $chunkSizeDesc (自适应动态调节中)"
@@ -714,20 +735,20 @@ fun SettingsScreen(
                                 PreferenceSliderItem(
                                     title = "基准分片大小",
                                     summary = chunkSizeSummary,
-                                    value = currentChunkIndex.toFloat(),
-                                    onValueChange = { newIdx ->
-                                        val idx = newIdx.roundToInt().coerceIn(0, chunkOptions.lastIndex)
-                                        val newChunkSize = chunkOptions[idx]
-                                        if (newChunkSize != config.btrChunkSizeKb) {
-                                            onConfigChange(config.copy(btrChunkSizeKb = newChunkSize))
+                                    value = previewChunkIndex.toFloat(),
+                                    onValueChange = { previewChunkIndex = it.roundToInt().coerceIn(0, chunkOptions.lastIndex) },
+                                    onValueChangeFinished = {
+                                        val finalSize = chunkOptions[previewChunkIndex]
+                                        if (finalSize != config.btrChunkSizeKb) {
+                                            onConfigChange(config.copy(btrChunkSizeKb = finalSize))
                                         }
                                     },
                                     valueRange = 0f..3f,
                                     steps = 2,
                                     showKeyPoints = true,
                                     keyPoints = listOf(0f, 1f, 2f, 3f),
-                                    valueLabel = "${config.btrChunkSizeKb} KB",
-                                    enabled = config.enabled && config.enableBtr
+                                    valueLabel = "$previewChunkSize KB",
+                                    enabled = slidersEnabled
                                 )
                             }
                         }
@@ -769,14 +790,17 @@ private fun SingleChoiceDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .selectableGroup()
                     .verticalScroll(rememberScrollState())
             ) {
                 items.forEachIndexed { index, text ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .selectable(
                                 selected = (index == selectedIndex),
+                                role = Role.RadioButton,
                                 onClick = { onSelect(index) }
                             )
                             .padding(vertical = 10.dp, horizontal = 4.dp),
@@ -784,7 +808,7 @@ private fun SingleChoiceDialog(
                     ) {
                         RadioButton(
                             selected = (index == selectedIndex),
-                            onClick = { onSelect(index) }
+                            onClick = null
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -906,14 +930,17 @@ private fun ProxyHostDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .selectableGroup()
                     .verticalScroll(rememberScrollState())
             ) {
                 presets.forEachIndexed { index, (host, label) ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .selectable(
                                 selected = (selectedPresetIndex == index),
+                                role = Role.RadioButton,
                                 onClick = { selectedPresetIndex = index }
                             )
                             .padding(vertical = 10.dp, horizontal = 4.dp),
@@ -921,7 +948,7 @@ private fun ProxyHostDialog(
                     ) {
                         RadioButton(
                             selected = (selectedPresetIndex == index),
-                            onClick = { selectedPresetIndex = index }
+                            onClick = null
                         )
                         Column(modifier = Modifier.padding(start = 8.dp)) {
                             Text(text = label, fontSize = 14.sp)
@@ -937,8 +964,10 @@ private fun ProxyHostDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .selectable(
                             selected = (selectedPresetIndex == presets.size),
+                            role = Role.RadioButton,
                             onClick = { selectedPresetIndex = presets.size }
                         )
                         .padding(vertical = 10.dp, horizontal = 4.dp),
@@ -946,7 +975,7 @@ private fun ProxyHostDialog(
                 ) {
                     RadioButton(
                         selected = (selectedPresetIndex == presets.size),
-                        onClick = { selectedPresetIndex = presets.size }
+                        onClick = null
                     )
                     Text(
                         text = "自定义中继域名",
@@ -1253,6 +1282,7 @@ private fun McdnStrategyDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .selectableGroup()
                     .verticalScroll(rememberScrollState())
             ) {
                 strategies.forEach { (key, info) ->
@@ -1261,8 +1291,10 @@ private fun McdnStrategyDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .selectable(
                                 selected = isSelected,
+                                role = Role.RadioButton,
                                 onClick = { onSelect(key) }
                             )
                             .padding(vertical = 10.dp, horizontal = 4.dp),
@@ -1270,7 +1302,7 @@ private fun McdnStrategyDialog(
                     ) {
                         RadioButton(
                             selected = isSelected,
-                            onClick = { onSelect(key) }
+                            onClick = null
                         )
                         Column(modifier = Modifier.padding(start = 8.dp)) {
                             Text(text = label, fontSize = 14.sp, fontWeight = FontWeight.Medium)

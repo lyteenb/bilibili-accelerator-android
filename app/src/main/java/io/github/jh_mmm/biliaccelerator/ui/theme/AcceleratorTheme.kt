@@ -1,6 +1,11 @@
 package io.github.jh_mmm.biliaccelerator.ui.theme
 
+import android.app.Activity
+import android.database.ContentObserver
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -11,10 +16,18 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 val BiliBlue = Color(0xFF00AEEC)
 val BiliPink = Color(0xFFFB7299)
@@ -30,21 +43,24 @@ val TagBtrFailover = Color(0xFFE67E22)
 val MiuixLightBackground = Color(0xFFF4F5F7)
 val MiuixLightCard = Color(0xFFFFFFFF)
 val MiuixLightTextPrimary = Color(0xFF191919)
-val MiuixLightTextSecondary = Color(0xFF888888)
-val MiuixLightDivider = Color(0xFFEBEBEB)
+val MiuixLightTextSecondary = Color(0xFF595D66)
+val MiuixLightDivider = Color(0xFFD8DCE2)
 
 val MiuixDarkBackground = Color(0xFF101010)
 val MiuixDarkCard = Color(0xFF1E1E20)
 val MiuixDarkTextPrimary = Color(0xFFF2F2F2)
-val MiuixDarkTextSecondary = Color(0xFF8E8E93)
-val MiuixDarkDivider = Color(0xFF2C2C2E)
+val MiuixDarkTextSecondary = Color(0xFFA8ABB2)
+val MiuixDarkDivider = Color(0xFF34363C)
+
+private val lightPrimary = Color(0xFF006D99)
+private val lightSecondary = Color(0xFFB82E58)
 
 private val MiuixLightColorScheme = lightColorScheme(
-    primary = BiliBlue,
+    primary = lightPrimary,
     onPrimary = Color.White,
     primaryContainer = Color(0xFFE0F4FD),
     onPrimaryContainer = Color(0xFF00354B),
-    secondary = BiliPink,
+    secondary = lightSecondary,
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFFFD9E2),
     onSecondaryContainer = Color(0xFF3E001D),
@@ -76,11 +92,11 @@ private val MiuixDarkColorScheme = darkColorScheme(
 )
 
 private val Material3LightColorScheme = lightColorScheme(
-    primary = BiliBlue,
+    primary = lightPrimary,
     onPrimary = Color.White,
     primaryContainer = Color(0xFFBBE9FF),
     onPrimaryContainer = Color(0xFF001F2A),
-    secondary = BiliPink,
+    secondary = lightSecondary,
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFFFD9E2),
     onSecondaryContainer = Color(0xFF3B071F),
@@ -113,6 +129,7 @@ private val Material3DarkColorScheme = darkColorScheme(
 
 val LocalResolvedDarkTheme = staticCompositionLocalOf { false }
 val LocalUiStyle = staticCompositionLocalOf { UiStyle.MIUIX }
+val LocalReducedMotion = staticCompositionLocalOf { false }
 
 @Composable
 fun AcceleratorTheme(
@@ -121,6 +138,36 @@ fun AcceleratorTheme(
 ) {
     val darkTheme = preferences.themeMode.resolveDark(isSystemInDarkTheme())
     val context = LocalContext.current
+    val view = LocalView.current
+    val resolver = context.contentResolver
+    val animatorScale = Settings.Global.ANIMATOR_DURATION_SCALE
+    fun animationsDisabled(): Boolean = runCatching {
+        Settings.Global.getFloat(resolver, animatorScale, 1f) == 0f
+    }.getOrDefault(false)
+
+    var reducedMotion by remember(resolver) { mutableStateOf(animationsDisabled()) }
+    DisposableEffect(resolver) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reducedMotion = animationsDisabled()
+            }
+        }
+        val registered = runCatching {
+            resolver.registerContentObserver(Settings.Global.getUriFor(animatorScale), false, observer)
+        }.isSuccess
+        reducedMotion = animationsDisabled()
+        onDispose { if (registered) resolver.unregisterContentObserver(observer) }
+    }
+
+    val window = (context as? Activity)?.window
+    LaunchedEffect(window, view, darkTheme) {
+        if (window != null && !view.isInEditMode) {
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !darkTheme
+                isAppearanceLightNavigationBars = !darkTheme
+            }
+        }
+    }
 
     val colors: ColorScheme = when (preferences.style) {
         UiStyle.MATERIAL3 -> {
@@ -137,7 +184,8 @@ fun AcceleratorTheme(
 
     CompositionLocalProvider(
         LocalResolvedDarkTheme provides darkTheme,
-        LocalUiStyle provides preferences.style
+        LocalUiStyle provides preferences.style,
+        LocalReducedMotion provides reducedMotion
     ) {
         MaterialTheme(
             colorScheme = colors,
