@@ -52,6 +52,10 @@ jobs:
           printf '%s\n' "$gradle_version"
           grep -Eq '^Launcher JVM:[[:space:]]+17\.0\.21\.1([[:space:]]|$)' <<< "$gradle_version"
 
+      - name: Install Android SDK packages
+        shell: bash
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;35.0.0"'
+
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
