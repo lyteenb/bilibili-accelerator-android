@@ -76,7 +76,7 @@ class HookEntry : XposedModule() {
 
             // 放行 Android 9+ 本地回环 127.0.0.1 明文 HTTP 流量限制
             NetworkSecurityHook.init(this, classLoader) {
-                io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.isStarted
+                io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.port
             }
 
             // 在媒体播放进程中启动轻量级 BTR 本地回环代理服务

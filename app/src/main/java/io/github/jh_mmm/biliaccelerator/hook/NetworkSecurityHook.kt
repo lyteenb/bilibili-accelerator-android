@@ -2,59 +2,51 @@ package io.github.jh_mmm.biliaccelerator.hook
 
 import android.util.Log
 import io.github.libxposed.api.XposedModule
+import java.lang.reflect.Modifier
 
 object NetworkSecurityHook {
 
     private const val TAG = "BiliAccelerator-NetSec"
+    private val policyClassNames = listOf(
+        "android.security.NetworkSecurityPolicy",
+        "android.security.net.config.FrameworkNetworkSecurityPolicy",
+        "libcore.net.NetworkSecurityPolicy\$DefaultNetworkSecurityPolicy"
+    )
 
     @Volatile
     var isHooked: Boolean = false
         internal set
 
-    fun init(module: XposedModule, classLoader: ClassLoader, isBtrActive: () -> Boolean) {
-        try {
-            val policyClass = try {
-                classLoader.loadClass("android.security.NetworkSecurityPolicy")
-            } catch (_: Throwable) {
-                null
-            } ?: return
+    internal fun allowsBtrCleartext(host: String?, activeProxyPort: Int): Boolean =
+        activeProxyPort > 0 && (host == "127.0.0.1" || host == "127.0.0.1:$activeProxyPort")
 
-            // 1. Hook isCleartextTrafficPermitted(String hostname)
-            val hostMethods = (policyClass.declaredMethods + policyClass.methods).distinct().filter {
-                it.name == "isCleartextTrafficPermitted" && it.parameterTypes.size == 1 && it.parameterTypes[0] == String::class.java
+    @Synchronized
+    fun init(module: XposedModule, classLoader: ClassLoader, activeProxyPort: () -> Int) {
+        if (isHooked) return
+        val hostMethods = policyClassNames
+            .mapNotNull { runCatching { classLoader.loadClass(it) }.getOrNull() }
+            .flatMap { policy ->
+                runCatching { policy.declaredMethods.toList() }.getOrDefault(emptyList())
             }
-            for (m in hostMethods) {
-                try {
-                    module.hook(m).intercept { chain ->
-                        val host = chain.args.firstOrNull() as? String
-                        if (host != null && (host == "127.0.0.1" || host == "localhost" || host.startsWith("127.0.0.1:"))) {
-                            return@intercept true
-                        }
-                        chain.proceed()
-                    }
-                    isHooked = true
-                } catch (_: Throwable) {}
+            .filter { method ->
+                method.name == "isCleartextTrafficPermitted" &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                    method.parameterTypes.contentEquals(arrayOf(String::class.java))
             }
-
-            // 2. Hook 无参 isCleartextTrafficPermitted()
-            val noArgMethods = (policyClass.declaredMethods + policyClass.methods).distinct().filter {
-                it.name == "isCleartextTrafficPermitted" && it.parameterTypes.isEmpty()
+        for (method in hostMethods) {
+            try {
+                module.hook(method).intercept { chain ->
+                    val host = chain.args.firstOrNull() as? String
+                    if (allowsBtrCleartext(host, activeProxyPort())) true else chain.proceed()
+                }
+                isHooked = true
+            } catch (error: Throwable) {
+                Log.d(TAG, "Failed to hook ${method.declaringClass.name}: ${error.message}")
             }
-            for (m in noArgMethods) {
-                try {
-                    module.hook(m).intercept { chain ->
-                        if (isBtrActive()) true else chain.proceed()
-                    }
-                    isHooked = true
-                } catch (_: Throwable) {}
-            }
-
-            if (isHooked) {
-                HookStatusTracker.recordStatus("network_security", "android.security.NetworkSecurityPolicy")
-                Log.i(TAG, "NetworkSecurityPolicy cleartext hook successfully mounted")
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to hook NetworkSecurityPolicy: ${t.message}")
+        }
+        if (isHooked) {
+            HookStatusTracker.recordStatus("network_security", "NetworkSecurityPolicy (BTR loopback only)")
+            Log.i(TAG, "NetworkSecurityPolicy loopback-only cleartext hook installed")
         }
     }
 }
