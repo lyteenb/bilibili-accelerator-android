@@ -12,6 +12,7 @@ import android.os.Parcel
 import android.os.Process
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import io.github.libxposed.service.IXposedService
 
 /**
  * 现代 LibXposed 规范服务桥接组件。
@@ -43,8 +44,6 @@ class XposedServiceProvider : ContentProvider() {
         const val EXTRA_BINDER = "binder"
 
         const val DESCRIPTOR = "io.github.libxposed.service.IXposedService"
-        const val TRANSACTION_GET_FRAMEWORK_NAME = IBinder.FIRST_CALL_TRANSACTION + 2 // Code 3
-        const val TRANSACTION_GET_SCOPE = IBinder.FIRST_CALL_TRANSACTION + 10 // Code 11
 
         private val TRUSTED_PACKAGES = setOf(
             "org.lsposed.manager",
@@ -104,7 +103,7 @@ class XposedServiceProvider : ContentProvider() {
          * 校验传入 Binder 的身份与有效性：
          * 1. 校验 Binder 处于存活状态 (isBinderAlive && pingBinder)；
          * 2. 校验 Interface Descriptor 为 "io.github.libxposed.service.IXposedService" (通过 interfaceDescriptor 或 transact INTERFACE_TRANSACTION)；
-         * 3. 或通过 transact code 3 (TRANSACTION_getFrameworkName) 调 getFrameworkName() 要求返回包含 "LSPosed"。
+         * 3. 或通过 IXposedService.getFrameworkName() 验证 LSPosed 框架名称。
          */
         fun verifyLibXposedBinder(binder: IBinder): Boolean {
             val isAlive = runCatching { binder.isBinderAlive && binder.pingBinder() }.getOrDefault(false)
@@ -119,7 +118,7 @@ class XposedServiceProvider : ContentProvider() {
                 return true
             }
 
-            // 2. 或通过 transact code 3 调 getFrameworkName() 校验返回 "LSPosed"
+            // 2. 或通过 IXposedService 查询框架名称
             val frameworkName = queryFrameworkName(binder)
             if (frameworkName != null && frameworkName.contains("LSPosed", ignoreCase = true)) {
                 return true
@@ -156,53 +155,15 @@ class XposedServiceProvider : ContentProvider() {
             }
         }
 
-        fun queryFrameworkName(binder: IBinder): String? {
-            val data = runCatching { Parcel.obtain() }.getOrNull() ?: return null
-            val reply = runCatching { Parcel.obtain() }.getOrNull() ?: run {
-                runCatching { data.recycle() }
-                return null
-            }
-            return try {
-                data.writeInterfaceToken(DESCRIPTOR)
-                val ok = binder.transact(TRANSACTION_GET_FRAMEWORK_NAME, data, reply, 0)
-                if (ok) {
-                    reply.readException()
-                    reply.readString()
-                } else {
-                    null
-                }
-            } catch (t: Throwable) {
-                safeWarn("transact TRANSACTION_GET_FRAMEWORK_NAME failed: ${t.message}")
-                null
-            } finally {
-                runCatching { reply.recycle() }
-                runCatching { data.recycle() }
-            }
-        }
+        fun queryFrameworkName(binder: IBinder): String? =
+            runCatching { IXposedService.Stub.asInterface(binder)?.frameworkName }
+                .onFailure { safeWarn("IXposedService.getFrameworkName failed", it) }
+                .getOrNull()
 
-        fun queryFrameworkScope(binder: IBinder): List<String>? {
-            val data = runCatching { Parcel.obtain() }.getOrNull() ?: return null
-            val reply = runCatching { Parcel.obtain() }.getOrNull() ?: run {
-                runCatching { data.recycle() }
-                return null
-            }
-            return try {
-                data.writeInterfaceToken(DESCRIPTOR)
-                val ok = binder.transact(TRANSACTION_GET_SCOPE, data, reply, 0)
-                if (ok) {
-                    reply.readException()
-                    reply.createStringArrayList()
-                } else {
-                    null
-                }
-            } catch (t: Throwable) {
-                safeWarn("transact TRANSACTION_GET_SCOPE failed: ${t.message}")
-                null
-            } finally {
-                runCatching { reply.recycle() }
-                runCatching { data.recycle() }
-            }
-        }
+        fun queryFrameworkScope(binder: IBinder): List<String>? =
+            runCatching { IXposedService.Stub.asInterface(binder)?.scope }
+                .onFailure { safeWarn("IXposedService.getScope failed", it) }
+                .getOrNull()
 
         @VisibleForTesting
         internal fun isScopeQuerySourceCurrent(binder: IBinder): Boolean {

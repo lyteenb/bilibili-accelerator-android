@@ -8,6 +8,8 @@ import io.github.jh_mmm.biliaccelerator.provider.XposedServiceProvider
 import io.github.jh_mmm.biliaccelerator.ui.MainActivity
 import io.github.jh_mmm.biliaccelerator.ui.MainActivity.ActivationState
 import io.github.jh_mmm.biliaccelerator.ui.dashboard.logItemKey
+import io.github.libxposed.service.IXposedService
+import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -301,6 +303,30 @@ class ActivationStateTest {
 
         // 拒绝任意未授权第三方普通应用 UID
         assertFalse("Unauthorized uid must be rejected", XposedServiceProvider.isCallerAuthorized(null, 99999))
+    }
+
+    @Test
+    fun typedXposedServiceReadsFrameworkNameAndScope() {
+        val scope = listOf("tv.danmaku.bili")
+        val service = Proxy.newProxyInstance(
+            IXposedService::class.java.classLoader, arrayOf(IXposedService::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getFrameworkName" -> "LSPosed"
+                "getScope" -> scope
+                else -> null
+            }
+        } as IXposedService
+        val binder = Proxy.newProxyInstance(
+            IBinder::class.java.classLoader, arrayOf(IBinder::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "queryLocalInterface" -> service.takeIf { args?.firstOrNull() == XposedServiceProvider.DESCRIPTOR }
+                else -> null
+            }
+        } as IBinder
+        assertEquals("LSPosed", XposedServiceProvider.queryFrameworkName(binder))
+        assertEquals(scope, XposedServiceProvider.queryFrameworkScope(binder))
     }
 
     @Test

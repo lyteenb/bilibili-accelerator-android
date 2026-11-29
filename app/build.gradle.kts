@@ -90,6 +90,7 @@ kotlin {
 
 dependencies {
     compileOnly("io.github.libxposed:api:101.0.0")
+    implementation("io.github.libxposed:interface:101.0.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
