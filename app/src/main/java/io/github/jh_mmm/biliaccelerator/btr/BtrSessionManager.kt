@@ -340,7 +340,10 @@ object BtrSessionManager {
         val results = mutableListOf<String>()
         val uri = BiliAcceleratorCore.parseUri(primaryUrl) ?: return emptyList()
         val path = uri.path
-        if (!path.contains("/upgcxcode/")) return emptyList()
+        if (!path.contains("/upgcxcode/") ||
+            !BtrHttpSafety.isAllowedUpstreamUrl(primaryUrl) ||
+            BiliAcceleratorCore.hasHostBoundSignature(uri)
+        ) return emptyList()
 
         // 对齐 BTR Issue #47：中继地址（Relay/MCDN）与 DRM 版权流严禁作为 Donor 母本合成普通镜像
         if (BiliAcceleratorCore.isRelayUrl(primaryUrl) || path.startsWith("/v1/resource/") || BiliAcceleratorCore.hasDrmSignal(primaryUrl)) {
@@ -397,7 +400,12 @@ object BtrSessionManager {
     ): List<String> {
         val uri = BiliAcceleratorCore.parseUri(primaryUrl) ?: return emptyList()
         val host = BiliAcceleratorCore.cleanHost(uri.host).lowercase()
-        if (!BiliAcceleratorCore.isRelayWrapper(primaryUrl)) return emptyList()
+        if (!BiliAcceleratorCore.isRelayWrapper(primaryUrl) ||
+            !BtrHttpSafety.isAllowedUpstreamUrl(primaryUrl)
+        ) return emptyList()
+        // Swapping the relay may keep the inner signature intact, but never use a local URL as its source.
+        val inner = BiliAcceleratorCore.unwrapRelayUrl(primaryUrl)?.let(BiliAcceleratorCore::parseUri)
+        if (inner == null || BiliAcceleratorCore.isLoopbackHost(inner.host)) return emptyList()
 
         val preferred = config?.proxyHost?.let { BiliAcceleratorCore.cleanHost(it).lowercase() }
         val candidates = (listOfNotNull(preferred) + BiliAcceleratorCore.OFFICIAL_RELAY_HOSTS)

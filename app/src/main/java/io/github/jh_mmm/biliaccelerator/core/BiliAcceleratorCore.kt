@@ -357,6 +357,19 @@ object BiliAcceleratorCore {
                 parsed.queryParam("os")?.equals("mcdn", ignoreCase = true) == true
     }
 
+    private val edgeBoundOsValues = setOf("bcache", "ppio", "xy", "p2p", "pcdn", "ks3", "08cbv")
+    private val mcdnSignatureParams = listOf("deadline", "sign", "signature", "token", "auth_key", "wsSecret", "wssecret")
+
+    internal fun hasHostBoundSignature(url: ParsedUri): Boolean {
+        val host = url.host.lowercase()
+        val os = url.queryParam("os")?.trim()?.lowercase()
+        // The os=mcdn marker alone can be present on ordinary MCDN URLs handled by existing explicit modes.
+        return host.contains("-bcache-") || host.contains(".bcache.") ||
+            os in edgeBoundOsValues ||
+            (os == "mcdn" && mcdnSignatureParams.any { !url.queryParam(it).isNullOrBlank() }) ||
+            (isAkamaiHost(host) && (url.queryParam("hdnts") != null || url.queryParam("hdnea") != null))
+    }
+
     fun isAkamaiHost(hostname: String): Boolean {
         val h = cleanHost(hostname).lowercase().substringBefore(':')
         return h.endsWith(".akamaized.net")
@@ -650,6 +663,9 @@ object BiliAcceleratorCore {
         val parsed = parseUri(original) ?: return noChange(original, "parse-failed")
         val hostname = parsed.host.lowercase()
         val segKey = extractSegmentKey(parsed.path)
+        if (isLoopbackHost(hostname)) {
+            return noChange(original, "loopback-pass", segmentKey = segKey)
+        }
         if (hasDrmSignal(original)) {
             return noChange(original, "drm-protected", isPcdn = false, isMcdn = false, segmentKey = segKey)
         }
@@ -699,10 +715,18 @@ object BiliAcceleratorCore {
                 isKnownP2pHost(hostname) ||
                 (hasNonDefaultPort && (isBiliFamily || hasBiliMediaSignature))
 
+        val hostBound = hasHostBoundSignature(parsed)
+        if (hostBound && isAkamaiHost(hostname)) {
+            return noChange(original, "akamai-pass", segmentKey = segKey)
+        }
+        if (hostBound && !isMcdn) {
+            return noChange(original, "edge-bound-pass", isPcdn = isPcdn, segmentKey = segKey)
+        }
+
         // 1. szbdyd / mountaintoys 调度器：直接恢复 xy_usource 参数所携带的真实原生 CDN 域名
         val isScheduler = hostname.endsWith(".szbdyd.com", ignoreCase = true) ||
                 hostname.endsWith(".mountaintoys.cn", ignoreCase = true)
-        if (isScheduler) {
+        if (isScheduler && !hostBound) {
             val rawSource = parsed.queryParam("xy_usource")
             val cleanedSource = cleanHost(rawSource)
             val hostOnly = cleanedSource.substringBefore(':')
@@ -768,6 +792,9 @@ object BiliAcceleratorCore {
                         segmentKey = segKey
                     )
                 }
+                if (hostBound) {
+                    return noChange(original, "edge-bound-pass", isMcdn = true, segmentKey = segKey)
+                }
                 val target = resolveTargetHost(config)
                 val rewritten = parsed.replaceAuthority(target)
                 if (rewritten != original) {
@@ -798,6 +825,9 @@ object BiliAcceleratorCore {
         }
 
         // 4. PCDN 拦截 / Force 模式 / Akamai 改写
+        if (hostBound) {
+            return noChange(original, "edge-bound-pass", isPcdn = isPcdn, isMcdn = isMcdn, segmentKey = segKey)
+        }
         val shouldRewrite = (isPcdn && config.blockPcdn) ||
                 (isAkamai && (config.rewriteAkamai || config.forceUpos)) ||
                 (config.forceUpos && (isBiliCdnHost(hostname) || isUposAkamai) && !isBstar)
@@ -854,7 +884,7 @@ object BiliAcceleratorCore {
             if (res.changed) {
                 onRewrite?.invoke(res)
                 filtered.add(res.finalUrl)
-            } else if (!res.isPcdn || !config.blockPcdn) {
+            } else if (!res.isPcdn || !config.blockPcdn || res.reason == "edge-bound-pass") {
                 filtered.add(url)
                 if (isOfficialBiliHost(parseUri(url)?.host)) {
                     hasCleanOfficial = true
@@ -863,7 +893,10 @@ object BiliAcceleratorCore {
         }
 
         val sampleUrl = rawList.firstOrNull()
-        if (!hasCleanOfficial && sampleUrl != null) {
+        val sample = sampleUrl?.let(::parseUri)
+        if (!hasCleanOfficial && sampleUrl != null && sample != null &&
+            !isLoopbackHost(sample.host) && !hasHostBoundSignature(sample)
+        ) {
             // 对齐 BTR Issue #47：中继/MCDN 地址、DRM 加密地址与 Akamai 地址严禁作为 Donor 生成普通 UPOS 镜像
             if (!isRelayUrl(sampleUrl) && !isAkamaiHost(sampleUrl) && !hasDrmSignal(sampleUrl)) {
                 val candidates = CANDIDATE_POOL.filter { it != target }

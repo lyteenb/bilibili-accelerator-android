@@ -422,6 +422,13 @@ class BiliAcceleratorCoreTest {
         assertEquals("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/54/12/34567.m4s?os=mcdn", resReplace.finalUrl)
         assertEquals("mcdn-host", resReplace.reason)
 
+        val signedMcdn = "$mcdnUrl&deadline=1700000000"
+        val signedReplace = BiliAcceleratorCore.rewriteUrl(signedMcdn, defaultConfig.copy(mcdnStrategy = "replace"))
+        assertEquals(signedMcdn, signedReplace.finalUrl)
+        assertFalse(signedReplace.changed)
+        val wrappedSigned = BiliAcceleratorCore.rewriteUrl(signedMcdn, defaultConfig.copy(mcdnStrategy = "proxy-all"))
+        assertEquals(signedMcdn, BiliAcceleratorCore.unwrapRelayUrl(wrappedSigned.finalUrl))
+
         // 4. proxyMcdn = false 关闭 MCDN 处理
         val resDisabled = BiliAcceleratorCore.rewriteUrl(mcdnUrl, defaultConfig.copy(proxyMcdn = false))
         assertFalse(resDisabled.changed)

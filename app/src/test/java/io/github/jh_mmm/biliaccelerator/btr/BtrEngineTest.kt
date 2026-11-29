@@ -114,6 +114,31 @@ class BtrEngineTest {
     }
 
     @Test
+    fun boundSignatureAndLoopbackCannotDonateMirrors() {
+        val path = "/upgcxcode/54/12/12345.m4s"
+        val primary = "https://upos-sz-mirrorali.bilivideo.com$path?os=bcache&deadline=1700000000"
+        val backup = primary.replace("mirrorali", "mirrorcos").replace("1700000000", "1700000001")
+        val config = AcceleratorConfig(forceUpos = true, blockPcdn = true)
+
+        for (url in listOf(
+            primary,
+            "https://cn-gd-bcache-01.bilivideo.com$path",
+            "https://upos-hz-mirrorakam.akamaized.net$path?hdnts=exp%3D1700000000",
+            "https://127.0.0.1$path",
+            "http://[::1]$path",
+            "https://example.net$path"
+        )) {
+            assertTrue(url, BtrSessionManager.synthesizeCompatibleBackups(url, config).isEmpty())
+        }
+        assertEquals(listOf(backup), BtrSessionManager.buildCandidatePlan(primary, listOf(backup), config).backupUrls)
+        assertFalse(BiliAcceleratorCore.rewriteUrl(primary, config).changed)
+        val signedAkamai = "https://upos-hz-mirrorakam.akamaized.net$path?hdnts=exp%3D1700000000"
+        assertEquals("akamai-pass", BiliAcceleratorCore.rewriteUrl(signedAkamai, config).reason)
+        assertFalse(BiliAcceleratorCore.rewriteUrl("https://127.0.0.1$path", config).changed)
+        assertEquals(listOf(primary, backup), BiliAcceleratorCore.filterAndFillBackupUrls(listOf(primary, backup), config))
+    }
+
+    @Test
     fun testSynthesizeCompatibleBackupsForOverseasAkamai() {
         val akamaiPrimary = "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/54/12/12345.m4s?deadline=1700000000"
         val backups = BtrSessionManager.synthesizeCompatibleBackups(akamaiPrimary)
