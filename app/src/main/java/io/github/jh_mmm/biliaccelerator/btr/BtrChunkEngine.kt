@@ -43,6 +43,7 @@ object BtrChunkEngine {
     private const val VIDEO_PROBE_BYTES = 128 * 1024
     private const val AUDIO_PROBE_BYTES = 64 * 1024
     private val probeSlotWaitNanos = TimeUnit.SECONDS.toNanos(2)
+    private const val PROBE_ROUTE_TIMEOUT_MS = 7_000L
     private const val MAX_PREFETCH_CHUNKS = 16
     private const val MAX_MEMORY_PREFETCH_BYTES = 8 * 1024 * 1024L
     private const val MAX_PENALTY_ENTRIES = 256
@@ -246,12 +247,23 @@ object BtrChunkEngine {
         val playerReferer: String?,
         val callFactory: (OkHttpClient, Request) -> Call,
         val trace: BtrRequestTrace?,
+        val probeTimeoutMs: Long,
         val excludedFallbackUrl: String? = null,
         val failures: AtomicInteger = AtomicInteger()
     ) {
+        private val forbiddenRoutes by lazy { ConcurrentHashMap.newKeySet<String>() }
+
         fun recordFailure(reason: RouteFailure) {
             failures.getAndUpdate { it or reason.bit }
         }
+
+        fun recordForbidden(url: String) {
+            forbiddenRoutes.add(url)
+        }
+
+        fun allExplicitlyForbidden(candidates: List<String>): Boolean =
+            candidates.isNotEmpty() && failures.get() == RouteFailure.AUTH.bit &&
+                forbiddenRoutes.containsAll(candidates)
     }
 
     private enum class RouteFailure(val bit: Int, val label: String) {
@@ -259,16 +271,24 @@ object BtrChunkEngine {
         HTTP(2, "http"),
         NETWORK(4, "network"),
         RANGE(8, "range"),
-        INVALID(16, "invalid")
+        INVALID(16, "invalid"),
+        PROBE_TIMEOUT(32, "probe_timeout")
     }
 
-    private fun failBeforeResponse(source: SourceRequest, out: OutputStream, stage: String) {
-        val flags = source.failures.get()
+    private fun failBeforeResponse(
+        source: SourceRequest,
+        out: OutputStream,
+        stage: String,
+        authCandidates: List<String> = emptyList()
+    ) {
+        val forbidden = source.allExplicitlyForbidden(authCandidates)
+        val status = if (forbidden) 403 else 502
         if (DebugEventBuffer.isEnabled) {
+            val flags = source.failures.get()
             val causes = RouteFailure.entries.filter { flags and it.bit != 0 }.joinToString("+") { it.label }
             DebugEventBuffer.record("BTR", "$stage failure=${causes.ifEmpty { "unavailable" }}")
         }
-        writeError(out, 502, "Bad Gateway", trace = source.trace)
+        writeError(out, status, if (forbidden) "Forbidden" else "Bad Gateway", trace = source.trace)
     }
 
     private enum class PipeResult { COMPLETE, FAILED_BEFORE_RESPONSE, FAILED_AFTER_RESPONSE }
@@ -298,12 +318,13 @@ object BtrChunkEngine {
         proxyPort: Int,
         userAgent: String?,
         referer: String?,
+        probeTimeoutMs: Long = PROBE_ROUTE_TIMEOUT_MS,
         callFactory: (OkHttpClient, Request) -> Call = OkHttpClient::newCall
     ) {
         val source = SourceRequest(
             session, stream, userAgent ?: session.userAgent ?: DEFAULT_USER_AGENT,
             BtrHttpSafety.validatedPlayerReferer(referer), callFactory,
-            BtrRequestTrace.start(session, head, range.isPartial)
+            BtrRequestTrace.start(session, head, range.isPartial), probeTimeoutMs
         )
         try {
             pipeResponse(source, range, head, out, concurrency, chunkSizeKb, autoConcurrency, autoChunkSize, proxyPort)
@@ -410,7 +431,8 @@ object BtrChunkEngine {
             } else if (safeFallback != null && safeFallback != attemptedDirect && !session.isUrlRejected(safeFallback)) {
                 BtrSessionManager.recordDirectFallback(session.originalUrl)
             }
-            failBeforeResponse(source, out, "probe_failed candidates=${probeCandidates.size}")
+            // An untried, busy or previously rejected candidate cannot prove an authentication failure.
+            failBeforeResponse(source, out, "probe_failed candidates=${probeCandidates.size}", fallbackCandidates)
             return
         }
         if (probe.transferred) return
@@ -595,11 +617,13 @@ object BtrChunkEngine {
         client: OkHttpClient,
         request: Request,
         waitForHost: Boolean = true,
+        probeDeadlineNanos: Long? = null,
         block: (Response, Long) -> T
     ): T {
         var current = request
         var redirectNanos = 0L
         repeat(5) {
+            if (probeDeadlineNanos != null && System.nanoTime() - probeDeadlineNanos >= 0L) throw BtrProbeTimeout()
             if (!BtrHttpSafety.isAllowedUpstreamUrl(current.url.toString())) {
                 throw IOException("Blocked unsafe upstream URL")
             }
@@ -609,21 +633,31 @@ object BtrChunkEngine {
                 val call = source.callFactory(client, current)
                 if (!source.stream.register(call)) throw IOException("Stream canceled")
                 try {
-                    val began = System.nanoTime()
-                    call.execute().use { response ->
-                        val redirected = BtrHttpClient.redirectRequest(current, response)
-                        if (redirected == null) {
-                            source.trace?.upstream(response.code, response.request.url.host)
-                            return block(response, began - redirectNanos)
+                    BtrProbeDeadline.watch(call, probeDeadlineNanos).use { probeWatch ->
+                        probeWatch?.check()
+                        val began = System.nanoTime()
+                        try {
+                            call.execute().use { response ->
+                                probeWatch?.check()
+                                val redirected = BtrHttpClient.redirectRequest(current, response)
+                                if (redirected == null) {
+                                    if (probeWatch != null && isFullProbeResponse(response)) probeWatch.leaveProbe()
+                                    source.trace?.upstream(response.code, response.request.url)
+                                    return block(response, began - redirectNanos)
+                                }
+                                val referer = refererFor(source, redirected.url)
+                                current = if (redirected.header("Referer") == referer) redirected else {
+                                    redirected.newBuilder().apply {
+                                        if (referer == null) removeHeader("Referer") else header("Referer", referer)
+                                    }.build()
+                                }
+                            }
+                        } catch (error: IOException) {
+                            if (probeWatch?.timedOut == true && error !is BtrProbeTimeout) throw BtrProbeTimeout()
+                            throw error
                         }
-                        val referer = refererFor(source, redirected.url)
-                        current = if (redirected.header("Referer") == referer) redirected else {
-                            redirected.newBuilder().apply {
-                                if (referer == null) removeHeader("Referer") else header("Referer", referer)
-                            }.build()
-                        }
+                        redirectNanos += System.nanoTime() - began
                     }
-                    redirectNanos += System.nanoTime() - began
                 } finally {
                     source.stream.unregister(call)
                 }
@@ -637,6 +671,7 @@ object BtrChunkEngine {
     private inline fun <T : Any> firstAvailableRoute(
         source: SourceRequest,
         urls: List<String>,
+        deadlineNanos: Long? = null,
         attempt: (String) -> T?
     ): T? {
         val waiting = orderedUrls(urls, source.session).toMutableList()
@@ -644,6 +679,7 @@ object BtrChunkEngine {
         while (waiting.isNotEmpty() && !source.stream.isClosed) {
             val candidates = waiting.iterator()
             while (candidates.hasNext() && !source.stream.isClosed) {
+                if (deadlineNanos != null && System.nanoTime() - deadlineNanos >= 0L) return null
                 try {
                     attempt(candidates.next())?.let { return it }
                     candidates.remove()
@@ -660,6 +696,10 @@ object BtrChunkEngine {
         return null
     }
 
+    private fun isFullProbeResponse(response: Response): Boolean =
+        response.code == 200 && response.header("Content-Range") == null &&
+            usesIdentityEncoding(response) && response.body != null
+
     private fun probeMedia(
         source: SourceRequest,
         urls: List<String>,
@@ -671,14 +711,18 @@ object BtrChunkEngine {
         val start = range.start ?: 0L
         val end = minOf(range.end ?: Long.MAX_VALUE, start + minOf(probeSize - 1L, Long.MAX_VALUE - start))
         val client = if (source.session.isAudio) BtrHttpClient.audioStreamClient else BtrHttpClient.probeClient
-        return firstAvailableRoute(source, urls) { url ->
+        val attemptNanos = TimeUnit.MILLISECONDS.toNanos(source.probeTimeoutMs)
+        val roundDeadline = System.nanoTime() + 2 * attemptNanos
+        return firstAvailableRoute(source, urls, roundDeadline) { url ->
             var writing = false
             try {
-                execute(source, client, request(source, url, "bytes=$start-$end"), waitForHost = false) { response, begin ->
+                val routeDeadline = minOf(roundDeadline, System.nanoTime() + attemptNanos)
+                execute(
+                    source, client, request(source, url, "bytes=$start-$end"),
+                    waitForHost = false, probeDeadlineNanos = routeDeadline
+                ) { response, begin ->
                     val host = response.request.url.host
-                    if (response.code == 200 && response.header("Content-Range") == null &&
-                        usesIdentityEncoding(response) && response.body != null
-                    ) {
+                    if (isFullProbeResponse(response)) {
                         // This exact upstream supplied the full representation.
                         writing = true
                         source.trace?.route(PlaybackDebugPath.PASSTHROUGH, response.code, host)
@@ -716,9 +760,18 @@ object BtrChunkEngine {
                 }
             } catch (error: IOException) {
                 if (writing) throw error
-                handleNetworkError(source, url, error)
+                if (error is BtrProbeTimeout) {
+                    source.recordFailure(RouteFailure.PROBE_TIMEOUT)
+                    DebugEventBuffer.recordLazy("BTR") { "probe_deadline host=${extractHostname(url)}" }
+                } else {
+                    handleNetworkError(source, url, error)
+                }
             }
             null
+        }.also { probe ->
+            if (probe == null && System.nanoTime() - roundDeadline >= 0L) {
+                source.recordFailure(RouteFailure.PROBE_TIMEOUT)
+            }
         }
     }
 
@@ -1039,6 +1092,7 @@ object BtrChunkEngine {
         if (source.stream.isClosed) return
         val code = response.code
         if (code == 403 || code == 401) {
+            if (code == 403) source.recordForbidden(url)
             rejectUrl(source, url, "auth_http_$code", RouteFailure.AUTH)
             return
         }

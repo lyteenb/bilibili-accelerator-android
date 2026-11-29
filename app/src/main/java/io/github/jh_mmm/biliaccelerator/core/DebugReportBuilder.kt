@@ -103,7 +103,8 @@ object DebugReportBuilder {
             val firstBody = events.firstOrNull { it.stage == PlaybackDebugStage.FIRST_BODY }
             val route = events.lastOrNull { it.stage == PlaybackDebugStage.ROUTE }
             val upstream = events.filter { it.stage == PlaybackDebugStage.UPSTREAM }.joinToString(" → ") {
-                "${it.status ?: "?"}@${it.host ?: "?"}×${it.count ?: 1}"
+                "${it.status ?: "?"}@${it.host ?: "?"}×${it.count ?: 1}" +
+                    (it.expiry?.let { state -> "[$state]" } ?: "")
             }
             out.appendLine(
                 "source=${group.first().source ?: "module"} playback=${key.playbackId} request=${key.requestId}" +

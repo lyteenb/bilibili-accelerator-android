@@ -2,6 +2,7 @@ package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
 import io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugExpiry
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugPath
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugResult
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugStage
@@ -80,8 +81,13 @@ class BtrProxyResponseTest {
         val previous = DebugEventBuffer.isEnabled
         DebugEventBuffer.setEnabled(true)
         try {
-            val denied = session(primary.replace("test.m4s", "log-denied.m4s"), maxNodes = 1)
-            assertEquals("HTTP/1.1 502 Bad Gateway", run(denied, responder = { response(it, 403) }).status)
+            val denied = session(primary.replace("test.m4s", "log-denied.m4s?deadline=1000000000"), maxNodes = 1)
+            assertEquals("HTTP/1.1 403 Forbidden", run(denied, responder = { response(it, 403) }).status)
+            val auth = DebugEventBuffer.snapshot().events.mapNotNull { it.playback }.single {
+                it.playbackId == denied.diagnosticPlaybackId() && it.stage == PlaybackDebugStage.UPSTREAM
+            }
+            assertEquals(PlaybackDebugExpiry.EXPIRED, auth.expiry)
+            assertFalse(auth.line().contains("1000000000"))
 
             val cancelled = session(primary.replace("test.m4s", "log-cancel.m4s"), maxNodes = 1)
             BtrCallRegistry().open(cancelled.sessionId).use { stream ->
@@ -108,7 +114,7 @@ class BtrProxyResponseTest {
             }
             val ends = DebugEventBuffer.snapshot().events.mapNotNull { it.playback }
                 .filter { it.stage == PlaybackDebugStage.END }.associateBy { it.playbackId }
-            assertEquals(502, ends.getValue(denied.diagnosticPlaybackId()).status)
+            assertEquals(403, ends.getValue(denied.diagnosticPlaybackId()).status)
             assertEquals(PlaybackDebugResult.FAILED, ends.getValue(denied.diagnosticPlaybackId()).result)
             assertEquals(PlaybackDebugResult.CANCELLED, ends.getValue(cancelled.diagnosticPlaybackId()).result)
             assertEquals(PlaybackDebugResult.DOWNSTREAM_CLOSED, ends.getValue(disconnected.diagnosticPlaybackId()).result)
@@ -292,7 +298,7 @@ class BtrProxyResponseTest {
     fun authFailureDoesNotBlockAnotherMediaUsingSameHost() {
         val denied = session(primary, maxNodes = 1)
         val allowed = session(primary.replace("test.m4s", "allowed.m4s"), maxNodes = 1)
-        assertEquals("HTTP/1.1 502 Bad Gateway", run(denied, responder = { response(it, 403) }).status)
+        assertEquals("HTTP/1.1 403 Forbidden", run(denied, responder = { response(it, 403) }).status)
         val content = "allowed".toByteArray()
         assertArrayEquals(content, run(allowed, responder = { rangedResponse(it, content) }).body)
     }
@@ -314,6 +320,73 @@ class BtrProxyResponseTest {
         } finally {
             DebugEventBuffer.setEnabled(previous)
         }
+    }
+
+    @Test
+    fun onlyExplicitForbiddenFromEveryRouteBeforeTheGetResponseTriggersRefresh() {
+        val a = primary.replace("mirrorali", "auth-proof-a")
+        val b = a.replace("auth-proof-a", "auth-proof-b")
+        val both = session(a, listOf(b))
+        val requests = mutableListOf<String>()
+        val auth = run(both, responder = {
+            requests.add(it.url.toString())
+            response(it, 403)
+        })
+        assertEquals(listOf(a, b), requests)
+        assertEquals("HTTP/1.1 403 Forbidden", auth.status)
+        assertEquals(0, auth.body.size)
+        assertEquals("HTTP/1.1 502 Bad Gateway", run(both, responder = {
+            error("Previously rejected URLs are not proof for the next request")
+        }).status)
+
+        val mixed = session(a, listOf(b))
+        assertEquals("HTTP/1.1 502 Bad Gateway", run(mixed, responder = {
+            response(it, if (it.url.toString() == a) 403 else 401)
+        }).status)
+        val head = session(a, maxNodes = 1)
+        assertEquals("HTTP/1.1 502 Bad Gateway", run(head, head = true, responder = { response(it, 403) }).status)
+    }
+
+    @Test(timeout = 5000)
+    fun stalledRangeProbeBodyTimesOutAndTheBackupStillServes() {
+        val a = primary.replace("mirrorali", "probe-timeout-a")
+        val b = a.replace("probe-timeout-a", "probe-timeout-b")
+        val cancelled = CountDownLatch(1)
+        val result = run(session(a, listOf(b)), "bytes=0-0", probeTimeoutMs = 500, createCall = { request ->
+            if (request.url.toString() == a) {
+                object : Call by FakeCall(request, {
+                    response(request, 206, contentRange = "bytes 0-0/1", contentLength = 1).newBuilder()
+                        .body(oneByteBody {
+                            assertTrue("Probe cancellation must interrupt the sampled body", cancelled.await(2, TimeUnit.SECONDS))
+                            throw SocketTimeoutException("probe cancelled")
+                        }).build()
+                }) {
+                    override fun cancel() = cancelled.countDown()
+                }
+            } else FakeCall(request) { rangedResponse(it, byteArrayOf(23)) }
+        }, responder = { error("Custom call required") })
+        assertEquals("HTTP/1.1 206 Partial Content", result.status)
+        assertArrayEquals(byteArrayOf(23), result.body)
+        assertEquals(0L, cancelled.count)
+    }
+
+    @Test(timeout = 5000)
+    fun rangeIgnored200CanOutliveProbeDeadlineWithoutCancellation() {
+        val untouched = CountDownLatch(1)
+        val media = session(primary.replace("mirrorali", "probe-full-stream"), maxNodes = 1)
+        val result = run(media, "bytes=0-0", probeTimeoutMs = 300, createCall = { request ->
+            object : Call by FakeCall(request, {
+                response(request, 200, contentLength = 1).newBuilder().body(oneByteBody {
+                    assertFalse("Full stream must outlive the probe deadline", untouched.await(500, TimeUnit.MILLISECONDS))
+                    42
+                }).build()
+            }) {
+                override fun cancel() = untouched.countDown()
+            }
+        }, responder = { error("Custom call required") })
+        assertEquals("HTTP/1.1 200 OK", result.status)
+        assertArrayEquals(byteArrayOf(42), result.body)
+        assertEquals(1L, untouched.count)
     }
 
     @Test
@@ -626,14 +699,16 @@ class BtrProxyResponseTest {
         range: String? = null,
         head: Boolean = false,
         referer: String? = null,
+        probeTimeoutMs: Long = 7_000L,
+        createCall: ((Request) -> Call)? = null,
         responder: (Request) -> Response
     ): LocalResponse {
         val output = ByteArrayOutputStream()
         BtrCallRegistry().open(session.sessionId).use { stream ->
             BtrChunkEngine.pipeStream(
                 session, if (head) BtrRangeRequest.Full else requireNotNull(BtrRangeRequest.parse(range)),
-                head, output, stream, 3, 128, false, false, 12345, null, referer
-            ) { _, request -> FakeCall(request, responder) }
+                head, output, stream, 3, 128, false, false, 12345, null, referer, probeTimeoutMs
+            ) { _, request -> createCall?.invoke(request) ?: FakeCall(request, responder) }
         }
         val bytes = output.toByteArray()
         val boundary = bytes.toString(Charsets.ISO_8859_1).indexOf("\r\n\r\n")
@@ -646,6 +721,24 @@ class BtrProxyResponseTest {
             ?: return response(request, 416, contentRange = "bytes */" + content.size)
         val bytes = content.copyOfRange(range.start.toInt(), range.end.toInt() + 1)
         return response(request, 206, bytes, "bytes ${range.start}-${range.end}/${content.size}", bytes.size)
+    }
+
+    private fun oneByteBody(readValue: () -> Int): ResponseBody = object : ResponseBody() {
+        private val data = object : Source {
+            private var consumed = false
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (consumed) return -1L
+                sink.writeByte(readValue())
+                consumed = true
+                return 1L
+            }
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() = Unit
+        }.buffer()
+
+        override fun contentType(): MediaType? = null
+        override fun contentLength(): Long = 1L
+        override fun source(): BufferedSource = data
     }
 
     private fun response(

@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 enum class PlaybackDebugStage { REQUEST, UPSTREAM, ROUTE, FIRST_BODY, END }
 enum class PlaybackDebugPath { GET, RANGE, HEAD, SEGMENTED, PASSTHROUGH, DIRECT }
 enum class PlaybackDebugResult { COMPLETE, CANCELLED, DOWNSTREAM_CLOSED, FAILED, REJECTED }
+enum class PlaybackDebugExpiry { EXPIRED, EXPIRING, VALID, UNKNOWN }
 
 data class PlaybackDebugEvent(
     val playbackId: String,
@@ -19,7 +20,8 @@ data class PlaybackDebugEvent(
     val result: PlaybackDebugResult? = null,
     val chunks: Int? = null,
     val resumed: Int? = null,
-    val failures: Int? = null
+    val failures: Int? = null,
+    val expiry: PlaybackDebugExpiry? = null
 ) {
     internal fun withSafeHost(): PlaybackDebugEvent =
         if (host == null || isSafeHost(host)) this else copy(host = null)
@@ -38,6 +40,7 @@ data class PlaybackDebugEvent(
         chunks?.let { addProperty("chunks", it) }
         resumed?.let { addProperty("resumed", it) }
         failures?.let { addProperty("failures", it) }
+        expiry?.let { addProperty("expiry", it.name) }
     }
 
     internal fun line(): String = buildString {
@@ -53,6 +56,7 @@ data class PlaybackDebugEvent(
         chunks?.let { append(" chunks=").append(it) }
         resumed?.let { append(" resumed_chunks=").append(it) }
         failures?.let { append(" upstream_errors=").append(it) }
+        expiry?.let { append(" signature_expiry=").append(it.name) }
     }
 
     companion object {
@@ -76,7 +80,8 @@ data class PlaybackDebugEvent(
                 obj.get("result")?.asString?.let(PlaybackDebugResult::valueOf),
                 obj.get("chunks")?.asInt?.takeIf { it >= 0 },
                 obj.get("resumed")?.asInt?.takeIf { it >= 0 },
-                obj.get("failures")?.asInt?.takeIf { it >= 0 }
+                obj.get("failures")?.asInt?.takeIf { it >= 0 },
+                obj.get("expiry")?.asString?.let(PlaybackDebugExpiry::valueOf)
             )
         }.getOrNull()
     }

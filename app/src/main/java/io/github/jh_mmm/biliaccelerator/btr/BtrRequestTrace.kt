@@ -2,9 +2,11 @@ package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugEvent
+import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugExpiry
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugPath
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugResult
 import io.github.jh_mmm.biliaccelerator.core.PlaybackDebugStage
+import okhttp3.HttpUrl
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -15,7 +17,7 @@ internal class BtrRequestTrace private constructor(
     private val requestId: Long,
     private val method: PlaybackDebugPath
 ) {
-    private data class UpstreamKey(val status: Int, val host: String)
+    private data class UpstreamKey(val status: Int, val host: String, val expiry: PlaybackDebugExpiry?)
     private data class UpstreamCount(val timestamp: Long, val elapsedMs: Long, var count: Int = 1)
     private val began = System.nanoTime()
     private val upstream = LinkedHashMap<UpstreamKey, UpstreamCount>()
@@ -37,10 +39,13 @@ internal class BtrRequestTrace private constructor(
     }
 
     @Synchronized
-    fun upstream(status: Int, host: String) {
+    fun upstream(status: Int, url: HttpUrl) {
         if (finished) return
         if (status >= 400) upstreamErrors++
-        val key = UpstreamKey(status, host)
+        val expiry = if (status == 401 || status == 403) {
+            BtrSignatureExpiry.classify(url, System.currentTimeMillis() / 1000L)
+        } else null
+        val key = UpstreamKey(status, url.host, expiry)
         val seen = upstream[key]
         if (seen != null) {
             seen.count++
@@ -98,7 +103,8 @@ internal class BtrRequestTrace private constructor(
         }
         for ((key, count) in observations) {
             emit(PlaybackDebugEvent(playbackId, requestId, PlaybackDebugStage.UPSTREAM,
-                status = key.status, host = key.host, elapsedMs = count.elapsedMs, count = count.count),
+                status = key.status, host = key.host, elapsedMs = count.elapsedMs, count = count.count,
+                expiry = key.expiry),
                 count.timestamp)
         }
         val finalResult = result ?: when {
