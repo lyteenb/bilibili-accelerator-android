@@ -6,6 +6,8 @@ import io.github.jh_mmm.biliaccelerator.core.RelayHealthRegistry
 import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.hook.RemoteClient
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -240,7 +242,7 @@ object BtrChunkEngine {
         val session: BtrMediaSession,
         val stream: BtrCallRegistry.Stream,
         val userAgent: String,
-        val referer: String,
+        val playerReferer: String?,
         val callFactory: (OkHttpClient, Request) -> Call,
         val excludedFallbackUrl: String? = null
     )
@@ -271,10 +273,13 @@ object BtrChunkEngine {
         autoChunkSize: Boolean,
         proxyPort: Int,
         userAgent: String?,
-        referer: String,
+        referer: String?,
         callFactory: (OkHttpClient, Request) -> Call = OkHttpClient::newCall
     ) {
-        val source = SourceRequest(session, stream, userAgent ?: session.userAgent ?: DEFAULT_USER_AGENT, referer, callFactory)
+        val source = SourceRequest(
+            session, stream, userAgent ?: session.userAgent ?: DEFAULT_USER_AGENT,
+            BtrHttpSafety.validatedPlayerReferer(referer), callFactory
+        )
         val plan = session.candidatePlan
         val candidates = (listOf(session.primaryUrl) + (plan?.backupUrls ?: session.backupUrls))
             .filter(BtrHttpSafety::isAllowedUpstreamUrl).distinct()
@@ -503,14 +508,21 @@ object BtrChunkEngine {
         }
     }
 
-    private fun request(source: SourceRequest, url: String, range: String?, head: Boolean = false): Request =
-        Request.Builder().url(url)
-            .header("Referer", source.referer)
+    private fun refererFor(source: SourceRequest, url: HttpUrl): String? =
+        source.playerReferer ?: source.session.referer.takeUnless {
+            source.session.isNativeAppStream || BtrHttpSafety.isNativeAppUrl(url)
+        }
+
+    private fun request(source: SourceRequest, url: String, range: String?, head: Boolean = false): Request {
+        val upstream = url.toHttpUrl()
+        return Request.Builder().url(upstream)
             .header("User-Agent", source.userAgent)
             .header("Accept-Encoding", "identity")
             .apply {
+                refererFor(source, upstream)?.let { header("Referer", it) }
                 if (head) head() else if (range != null) header("Range", range)
             }.build()
+    }
 
     private inline fun <T> execute(
         source: SourceRequest,
@@ -533,8 +545,14 @@ object BtrChunkEngine {
                 try {
                     val began = System.nanoTime()
                     call.execute().use { response ->
-                        current = BtrHttpClient.redirectRequest(current, response)
+                        val redirected = BtrHttpClient.redirectRequest(current, response)
                             ?: return block(response, began - redirectNanos)
+                        val referer = refererFor(source, redirected.url)
+                        current = if (redirected.header("Referer") == referer) redirected else {
+                            redirected.newBuilder().apply {
+                                if (referer == null) removeHeader("Referer") else header("Referer", referer)
+                            }.build()
+                        }
                     }
                     redirectNanos += System.nanoTime() - began
                 } finally {

@@ -153,8 +153,6 @@ object BtrLocalProxyServer {
             stream.use {
                 val userAgent = request.headers["user-agent"]?.takeIf(::isUpstreamHeader)?.take(1024)
                 val referer = request.headers["referer"]
-                    ?.takeIf { isUpstreamHeader(it) && (it.startsWith("https://") || it.startsWith("http://")) }
-                    ?.take(2048) ?: session.referer
                 BtrChunkEngine.pipeStream(
                     session, range, head, output, stream,
                     config.concurrency, config.chunkSizeKb, config.autoConcurrency, config.autoChunkSize,

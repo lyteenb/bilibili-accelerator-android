@@ -2,6 +2,7 @@ package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
 import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Collections
 import java.util.UUID
 import java.util.WeakHashMap
@@ -31,6 +32,9 @@ data class BtrMediaSession(
     @Volatile var contentType: String? = null
 ) {
     internal val safeFallbackUrl = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl)
+    internal val isNativeAppStream = sequenceOf(originalUrl, primaryUrl).any { url ->
+        BiliAcceleratorCore.unwrapRelayUrl(url)?.toHttpUrlOrNull()?.let(BtrHttpSafety::isNativeAppUrl) == true
+    }
     @Volatile internal var candidatePlan: BtrCandidatePlan? = null
     @Volatile internal var sample: BtrMediaSample? = null
     internal val verifiedCandidates = ConcurrentHashMap<String, BtrMediaSample>()

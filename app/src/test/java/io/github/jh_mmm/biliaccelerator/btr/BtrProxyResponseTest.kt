@@ -65,6 +65,39 @@ class BtrProxyResponseTest {
     }
 
     @Test
+    fun nativeRequestsAvoidSyntheticWebRefererAndKeepValidatedPlayerReferer() {
+        val mobileUrl = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/20/app.m4s?platform=android_64"
+        val stream = session(mobileUrl)
+        val requests = mutableListOf<Request>()
+        val responder: (Request) -> Response = {
+            requests.add(it)
+            rangedResponse(it, byteArrayOf(1))
+        }
+
+        run(stream, "bytes=0-0", responder = responder)
+        assertNull(requests.removeAt(0).header("Referer"))
+        run(stream, "bytes=0-0", referer = "https://www.bilibili.com@evil.example/path", responder = responder)
+        assertNull(requests.removeAt(0).header("Referer"))
+        run(stream, "bytes=0-0", referer = "https://www.bilibili.com/video/BVExample?token=secret#fragment", responder = responder)
+        assertEquals("https://www.bilibili.com/video/BVExample", requests.removeAt(0).header("Referer"))
+    }
+
+    @Test
+    fun webRefererIsRetainedForWebAndDroppedOnNativeRedirect() {
+        val mobileUrl = "$backup?platform=ios"
+        val requests = mutableListOf<Request>()
+        val responder: (Request) -> Response = {
+            requests.add(it)
+            if (it.url.toString() == primary) response(it, 302, location = mobileUrl)
+            else rangedResponse(it, byteArrayOf(1))
+        }
+        val response = run(session(primary), "bytes=0-0", responder = responder)
+        assertEquals("HTTP/1.1 206 Partial Content", response.status)
+        assertEquals("https://www.bilibili.com/", requests[0].header("Referer"))
+        assertNull(requests[1].header("Referer"))
+    }
+
+    @Test
     fun nonRangeFallbackStreamsTheSuccessfulResponseAndHeadSendsNoBody() {
         val content = "backup contents".toByteArray()
         val requests = mutableListOf<Request>()
@@ -491,13 +524,14 @@ class BtrProxyResponseTest {
         session: BtrMediaSession,
         range: String? = null,
         head: Boolean = false,
+        referer: String? = null,
         responder: (Request) -> Response
     ): LocalResponse {
         val output = ByteArrayOutputStream()
         BtrCallRegistry().open(session.sessionId).use { stream ->
             BtrChunkEngine.pipeStream(
                 session, if (head) BtrRangeRequest.Full else requireNotNull(BtrRangeRequest.parse(range)),
-                head, output, stream, 3, 128, false, false, 12345, null, session.referer
+                head, output, stream, 3, 128, false, false, 12345, null, referer
             ) { _, request -> FakeCall(request, responder) }
         }
         val bytes = output.toByteArray()

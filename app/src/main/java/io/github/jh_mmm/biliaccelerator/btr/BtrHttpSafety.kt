@@ -1,6 +1,7 @@
 package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.ResponseBody
 import java.io.BufferedInputStream
@@ -24,6 +25,23 @@ internal class HttpRequestTooLargeException(message: String) : Exception(message
 
 internal object BtrHttpSafety {
     const val MAX_UPSTREAM_BODY_BYTES = 2 * 1024 * 1024
+    private val nativePlatforms = setOf("android", "ios", "iphone", "ipad", "tv", "ott")
+
+    fun isNativeAppUrl(url: HttpUrl): Boolean {
+        val platform = url.queryParameter("platform")?.trim()?.lowercase() ?: return false
+        return platform in nativePlatforms || platform.startsWith("android_")
+    }
+
+    fun validatedPlayerReferer(value: String?): String? {
+        if (value == null || value.length > 2048 || value.any { it !in '!'..'~' }) return null
+        val url = value.toHttpUrlOrNull() ?: return null
+        if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        val host = url.host
+        if (host != "bilibili.com" && !host.endsWith(".bilibili.com") &&
+            host != "bilibili.tv" && !host.endsWith(".bilibili.tv")
+        ) return null
+        return url.newBuilder().query(null).fragment(null).build().toString()
+    }
     private val CONTENT_RANGE_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
     private val IPV4_LITERAL = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
 
