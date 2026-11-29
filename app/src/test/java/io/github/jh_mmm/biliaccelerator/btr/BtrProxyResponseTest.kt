@@ -216,6 +216,25 @@ class BtrProxyResponseTest {
     }
 
     @Test
+    fun exhaustedProbeKeepsAuthAndHttpFailureCausesAcrossRoutes() {
+        val denied = primary.replace("mirrorali", "auth-a").replace("test.m4s", "auth-mixed.m4s")
+        val unavailable = denied.replace("auth-a", "auth-b")
+        val previous = DebugEventBuffer.isEnabled
+        DebugEventBuffer.setEnabled(true)
+        val before = DebugEventBuffer.snapshot().events.size
+        try {
+            val result = run(session(denied, listOf(unavailable)), responder = {
+                response(it, if (it.url.toString() == denied) 403 else 503)
+            })
+            assertEquals("HTTP/1.1 502 Bad Gateway", result.status)
+            val events = DebugEventBuffer.snapshot().events.drop(before)
+            assertTrue(events.any { it.message == "probe_failed candidates=2 failure=auth+http" })
+        } finally {
+            DebugEventBuffer.setEnabled(previous)
+        }
+    }
+
+    @Test
     fun unsafeRedirectIsRejectedBeforeCreatingAnotherCall() {
         val calls = mutableListOf<String>()
         val result = run(session(primary, maxNodes = 1), responder = {

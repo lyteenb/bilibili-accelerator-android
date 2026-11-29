@@ -244,8 +244,30 @@ object BtrChunkEngine {
         val userAgent: String,
         val playerReferer: String?,
         val callFactory: (OkHttpClient, Request) -> Call,
-        val excludedFallbackUrl: String? = null
-    )
+        val excludedFallbackUrl: String? = null,
+        val failures: AtomicInteger = AtomicInteger()
+    ) {
+        fun recordFailure(reason: RouteFailure) {
+            failures.getAndUpdate { it or reason.bit }
+        }
+    }
+
+    private enum class RouteFailure(val bit: Int, val label: String) {
+        AUTH(1, "auth"),
+        HTTP(2, "http"),
+        NETWORK(4, "network"),
+        RANGE(8, "range"),
+        INVALID(16, "invalid")
+    }
+
+    private fun failBeforeResponse(source: SourceRequest, out: OutputStream, stage: String) {
+        val flags = source.failures.get()
+        if (DebugEventBuffer.isEnabled) {
+            val causes = RouteFailure.entries.filter { flags and it.bit != 0 }.joinToString("+") { it.label }
+            DebugEventBuffer.record("BTR", "$stage failure=${causes.ifEmpty { "unavailable" }}")
+        }
+        writeError(out, 502, "Bad Gateway")
+    }
 
     private enum class PipeResult { COMPLETE, FAILED_BEFORE_RESPONSE, FAILED_AFTER_RESPONSE }
     private enum class TransferOutcome { COMPLETE, FAILED, CANCELLED }
@@ -309,7 +331,7 @@ object BtrChunkEngine {
             if (probe != null && probe.totalLength >= 0L) {
                 writeHeaders(out, 200, "OK", probe.contentType, probe.totalLength, null, true)
             } else if (!stream.isClosed) {
-                writeError(out, 502, "Bad Gateway")
+                failBeforeResponse(source, out, "head_failed")
             }
             return
         }
@@ -353,8 +375,7 @@ object BtrChunkEngine {
             } else if (safeFallback != null && safeFallback != attemptedDirect && !session.isUrlRejected(safeFallback)) {
                 BtrSessionManager.recordDirectFallback(session.originalUrl)
             }
-            DebugEventBuffer.record("BTR", "probe_failed candidates=${probeCandidates.size}")
-            writeError(out, 502, "Bad Gateway")
+            failBeforeResponse(source, out, "probe_failed candidates=${probeCandidates.size}")
             return
         }
         if (probe.transferred) return
@@ -417,7 +438,9 @@ object BtrChunkEngine {
                 source.copy(excludedFallbackUrl = attemptedDirect), candidates.filterNot { it == attemptedDirect },
                 synthesized, sample, total, offset, resolved.end, activeChunkSize, caps, out, stats, ::beginResponse
             )
-            if (!headersSent && outcome == TransferOutcome.FAILED) writeError(out, 502, "Bad Gateway")
+            if (!headersSent && outcome == TransferOutcome.FAILED) {
+                failBeforeResponse(source, out, "chunk_failed_before_headers")
+            }
         } catch (error: IOException) {
             outcome = TransferOutcome.CANCELLED
             throw error
@@ -630,7 +653,7 @@ object BtrChunkEngine {
                     val parsed = BtrHttpSafety.parseContentRange(response.header("Content-Range"))
                     val total = parsed?.total
                     if (total == null || parsed.start != start || parsed.end != minOf(end, total - 1)) {
-                        rejectUrl(source, url, "probe_range_invalid")
+                        rejectUrl(source, url, "probe_range_invalid", RouteFailure.RANGE)
                         return@execute
                     }
                     val bytes = readChunk(response, start, parsed.end, total)
@@ -950,8 +973,14 @@ object BtrChunkEngine {
     private fun extractHostname(url: String): String =
         BiliAcceleratorCore.parseUri(url)?.host?.lowercase(Locale.ROOT).orEmpty()
 
-    private fun rejectUrl(source: SourceRequest, url: String, reason: String) {
+    private fun rejectUrl(
+        source: SourceRequest,
+        url: String,
+        reason: String,
+        failure: RouteFailure = RouteFailure.INVALID
+    ) {
         if (source.stream.isClosed) return
+        source.recordFailure(failure)
         source.session.rejectUrl(url)
         DebugEventBuffer.record("BTR", "$reason host=${extractHostname(url)}")
     }
@@ -960,8 +989,11 @@ object BtrChunkEngine {
         if (source.stream.isClosed) return
         val code = response.code
         if (code == 403 || code == 401) {
-            rejectUrl(source, url, "auth_http_$code")
-        } else if (httpStatusShouldMarkRelayHealth(code)) {
+            rejectUrl(source, url, "auth_http_$code", RouteFailure.AUTH)
+            return
+        }
+        source.recordFailure(if (code == 416) RouteFailure.RANGE else RouteFailure.HTTP)
+        if (httpStatusShouldMarkRelayHealth(code)) {
             penalizeHost(url, 30_000L)
             reportFailover(extractHostname(url), "HTTP $code", source.session.sessionId, 0)
         }
@@ -974,6 +1006,7 @@ object BtrChunkEngine {
             rejectUrl(source, url, "unsafe_upstream")
             return
         }
+        source.recordFailure(RouteFailure.NETWORK)
         if (error is EOFException || error is ProtocolException ||
             error is java.io.InterruptedIOException
         ) {
