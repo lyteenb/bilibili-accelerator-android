@@ -114,7 +114,9 @@ object RemoteClient {
                 if (saved != null) {
                     synchronized(configRefresh) {
                         if (!hasResolvedConfig) {
-                            cachedConfig = saved
+                            cachedConfig = saved.copy(customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(
+                                saved.customCdnPool, BiliAcceleratorCore.resolveProxyHost(saved)
+                            ))
                             hasResolvedConfig = true
                             applyDebugLogging(saved.enableDebugLogging)
                             Log.i(TAG, "Loaded cached config from local target app storage: targetHost=${saved.targetHost}")

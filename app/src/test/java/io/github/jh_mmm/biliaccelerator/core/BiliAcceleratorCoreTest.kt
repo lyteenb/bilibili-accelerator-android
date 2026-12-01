@@ -9,6 +9,21 @@ import org.junit.Test
 
 class BiliAcceleratorCoreTest {
 
+    @Test
+    fun customCdnPoolNormalizesOfficialHostsAndFiltersUnsuitableNodes() {
+        val cdn = "upos-sz-mirrorcos.bilivideo.com"
+        val configuredRelay = "upos-sz-mirrorali.bilivideo.com"
+        val hosts = listOf(
+            null, " HTTPS://${cdn.uppercase()}:443/ ", cdn,
+            "http://$cdn", "$cdn:8443", "relay-user@$cdn",
+            configuredRelay, "proxy-other.bilivideo.com", "upos-sz-mirror14b.bilivideo.com",
+            "edge.mcdn.bilivideo.cn", "node-bcache-a.bilivideo.com", "a.szbdyd.com",
+            "upos-test.akamaized.net"
+        )
+
+        assertEquals(listOf(cdn), BiliAcceleratorCore.normalizeCustomCdnPool(hosts, configuredRelay))
+    }
+
     private val defaultConfig = AcceleratorConfig(
         enabled = true,
         targetHost = "upos-sz-mirrorcos.bilivideo.com",

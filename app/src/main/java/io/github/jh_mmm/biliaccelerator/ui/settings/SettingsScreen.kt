@@ -188,6 +188,7 @@ fun SettingsScreen(
     if (showCustomCdnDialog) {
         CustomCdnPoolDialog(
             customPool = config.customCdnPool,
+            proxyHost = BiliAcceleratorCore.resolveProxyHost(config),
             onSave = { newPool ->
                 onConfigChange(config.copy(customCdnPool = newPool))
                 showCustomCdnDialog = false
@@ -861,6 +862,7 @@ private fun SingleChoiceDialog(
 @Composable
 private fun CustomCdnPoolDialog(
     customPool: List<String>,
+    proxyHost: String,
     onSave: (List<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -878,7 +880,7 @@ private fun CustomCdnPoolDialog(
                     .verticalScroll(rememberScrollState())
             ) {
                 Text(
-                    text = "每行填写一个官方 B 站 UPOS/CDN 域名。仅保留 *.bilivideo.com/.cn/.net；Akamai、裸 IP、HTTP 和非官方域名会被拒绝。留空则恢复默认同区域节点池。",
+                    text = "每行填写一个官方 B 站 UPOS/CDN 域名。已知 PCDN、调度、中继、Akamai 和非官方节点会被过滤。留空可恢复默认同区域节点池。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 8.dp)
@@ -900,17 +902,7 @@ private fun CustomCdnPoolDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                val hosts = textValue.lines()
-                    .map { BiliAcceleratorCore.cleanHost(it).substringBefore(':').trim().lowercase() }
-                    .filter {
-                        it.isNotBlank() &&
-                            BiliAcceleratorCore.isValidHost(it) &&
-                            BiliAcceleratorCore.isBiliCdnHost(it) &&
-                            !BiliAcceleratorCore.isAkamaiHost(it)
-                    }
-                    .distinct()
-                    .take(32)
-                onSave(hosts)
+                onSave(BiliAcceleratorCore.normalizeCustomCdnPool(textValue.lines(), proxyHost))
             }) {
                 Text("保存")
             }

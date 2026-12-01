@@ -126,7 +126,7 @@ class StatsProvider : ContentProvider() {
                 runCatching {
                     val type = object : TypeToken<List<String>>() {}.type
                     gson.fromJson<List<String>>(customCdnJson, type)
-                }.getOrDefault(emptyList())
+                }.getOrNull().orEmpty()
             } else {
                 emptyList()
             }
@@ -162,19 +162,23 @@ class StatsProvider : ContentProvider() {
                 btrConcurrency = sp.getInt(KEY_BTR_CONCURRENCY, 6).coerceIn(2, 16),
                 btrAutoChunkSize = sp.getBoolean(KEY_BTR_AUTO_CHUNK_SIZE, true),
                 btrChunkSizeKb = sp.getInt(KEY_BTR_CHUNK_SIZE_KB, 512).coerceIn(128, 2048),
-                customCdnPool = customPool
-                    .filter { BiliAcceleratorCore.isBiliCdnHost(it) && !BiliAcceleratorCore.isAkamaiHost(it) }
-                    .distinct()
-                    .take(32),
+                customCdnPool = customPool,
                 btrCdnPoolSize = sp.getInt(KEY_BTR_CDN_POOL_SIZE, 8).coerceIn(1, 32),
                 enableEpisodeAcceleration = sp.getBoolean(KEY_ENABLE_EPISODE_ACCELERATION, true),
                 enableDebugLogging = sp.getBoolean(KEY_ENABLE_DEBUG_LOGGING, false)
             )
-            return config.copy(proxyHost = BiliAcceleratorCore.resolveProxyHost(config))
+            val proxyHost = BiliAcceleratorCore.resolveProxyHost(config)
+            return config.copy(
+                proxyHost = proxyHost,
+                customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(customPool, proxyHost)
+            )
         }
 
         fun saveConfig(context: Context, config: AcceleratorConfig) {
             val sp = context.getSharedPreferences(PREFS_CONFIG, Context.MODE_PRIVATE)
+            val customPool = BiliAcceleratorCore.normalizeCustomCdnPool(
+                config.customCdnPool, BiliAcceleratorCore.resolveProxyHost(config)
+            )
             sp.edit()
                 .putBoolean(KEY_ENABLED, config.enabled)
                 .putString(KEY_TARGET_HOST, config.targetHost)
@@ -191,7 +195,7 @@ class StatsProvider : ContentProvider() {
                 .putInt(KEY_BTR_CONCURRENCY, config.btrConcurrency)
                 .putBoolean(KEY_BTR_AUTO_CHUNK_SIZE, config.btrAutoChunkSize)
                 .putInt(KEY_BTR_CHUNK_SIZE_KB, config.btrChunkSizeKb)
-                .putString(KEY_CUSTOM_CDN_POOL, gson.toJson(config.customCdnPool))
+                .putString(KEY_CUSTOM_CDN_POOL, gson.toJson(customPool))
                 .putInt(KEY_BTR_CDN_POOL_SIZE, config.btrCdnPoolSize)
                 .putBoolean(KEY_ENABLE_EPISODE_ACCELERATION, config.enableEpisodeAcceleration)
                 .putBoolean(KEY_ENABLE_DEBUG_LOGGING, config.enableDebugLogging)

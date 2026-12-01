@@ -1,10 +1,28 @@
 package io.github.jh_mmm.biliaccelerator.hook
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NetworkSecurityHookTest {
+    private open class BasePolicy {
+        @Suppress("UNUSED_PARAMETER")
+        fun isCleartextTrafficPermitted(host: String): Boolean = false
+        fun isCleartextTrafficPermitted(): Boolean = false
+    }
+
+    private class RomPolicy : BasePolicy()
+
+    @Test
+    fun findsInheritedHostPolicyOnRomSpecificImplementation() {
+        val methods = NetworkSecurityHook.collectHostPolicyMethods(RomPolicy::class.java)
+
+        assertEquals(listOf(BasePolicy::class.java.getDeclaredMethod(
+            "isCleartextTrafficPermitted", String::class.java
+        )), methods)
+    }
+
     @Test
     fun onlyActiveBtrLoopbackIsAllowed() {
         val port = 12345

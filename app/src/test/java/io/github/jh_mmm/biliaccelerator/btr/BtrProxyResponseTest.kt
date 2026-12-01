@@ -40,6 +40,59 @@ class BtrProxyResponseTest {
     private val backup = primary.replace("mirrorali", "mirrorcos")
 
     @Test
+    fun rewrittenRelay403PromotesOnlyTheSameRegionAndTrackNativeBackup() {
+        val original = primary.replace("test.m4s", "auth-promote.m4s")
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val secondRelay = wrap("proxy-tf-all-tx.bilivideo.com", original)
+        val native = original.replace("mirrorali", "mirrorcos") + "?token=native"
+        val media = session(relay, listOf(
+            native.replace("mirrorcos", "mirrorcosov"),
+            native.replace("auth-promote", "other-track"),
+            native
+        ), original, maxNodes = 2)
+        val calls = ConcurrentLinkedQueue<String>()
+        val content = ByteArray(300_000) { (it % 251).toByte() }
+
+        val response = run(media) { request ->
+            calls.add(request.url.toString())
+            when (request.url.toString()) {
+                relay, secondRelay -> response(request, 403)
+                native -> rangedResponse(request, content)
+                else -> error("Unexpected source before native fallback: ${request.url.host}")
+            }
+        }
+        assertArrayEquals(content, response.body)
+        assertEquals(listOf(relay, native), calls.take(2))
+
+        val seek = run(media, "bytes=224000-224010") { request ->
+            assertEquals(native, request.url.toString())
+            rangedResponse(request, content)
+        }
+        assertArrayEquals(content.copyOfRange(224000, 224011), seek.body)
+    }
+
+    @Test
+    fun rewrittenRelayDoesNotPromoteNativeBackupAfterNon403Failure() {
+        val original = primary.replace("test.m4s", "auth-no-promote.m4s")
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val secondRelay = wrap("proxy-tf-all-tx.bilivideo.com", original)
+        val native = original.replace("mirrorali", "mirrorcos")
+        val media = session(relay, listOf(native, secondRelay), original, maxNodes = 2)
+        val calls = mutableListOf<String>()
+
+        val response = run(media, "bytes=0-0") { request ->
+            calls.add(request.url.toString())
+            when (request.url.toString()) {
+                relay -> response(request, 401)
+                secondRelay -> rangedResponse(request, byteArrayOf(9))
+                else -> error("Unexpected use of the native fallback")
+            }
+        }
+        assertArrayEquals(byteArrayOf(9), response.body)
+        assertEquals(listOf(relay, secondRelay), calls)
+    }
+
+    @Test
     fun playbackDiagnosticsCorrelateAuthFallbackAndPassthrough() {
         val previous = DebugEventBuffer.isEnabled
         DebugEventBuffer.setEnabled(true)

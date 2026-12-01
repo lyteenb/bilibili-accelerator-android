@@ -490,6 +490,12 @@ class BtrEngineTest {
     }
 
     @Test
+    fun knownPcdnCannotSupplyAnOfficialMirrorPool() {
+        val url = "https://upos-sz-mirror14b.bilivideo.com/upgcxcode/54/12/12345.m4s"
+        assertTrue(BtrSessionManager.synthesizeCompatibleBackups(url).isEmpty())
+    }
+
+    @Test
     fun testDirectUposRequiresTwoTrustedCandidatesBeforeEnteringBtr() {
         val primary = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/12345.m4s"
         val onlySameHost = AcceleratorConfig(

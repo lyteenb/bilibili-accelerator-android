@@ -148,13 +148,25 @@ object BiliAcceleratorCore {
         return if (isOverseasEnvironment()) OVERSEAS_CANDIDATE_POOL.first() else MAINLAND_CANDIDATE_POOL.first()
     }
 
-    internal fun normalizeCustomCdnPool(hosts: List<String>): List<String> = hosts
-        .map { cleanHost(it).lowercase() }
-        .filter { isBiliCdnHost(it) && !isAkamaiHost(it) }
-        .distinct()
+    internal fun isUnsuitableMirrorHost(host: String, proxyHost: String?): Boolean =
+        isKnownP2pHost(host) || isMcdnHost(host) || host.startsWith("proxy-") ||
+            host == proxyHost || host.contains("-bcache-") || host.contains(".bcache.")
+
+    internal fun normalizeCustomCdnPool(hosts: List<String?>?, proxyHost: String?): List<String> =
+        hosts.orEmpty().asSequence().mapNotNull { raw ->
+            val input = raw?.trim() ?: return@mapNotNull null
+            if (input.startsWith("http://", ignoreCase = true) || '@' in input) return@mapNotNull null
+            val host = cleanHost(input).lowercase().removeSuffix(":443")
+            host.takeIf {
+                ':' !in it && isValidHost(it) && isBiliCdnHost(it) && !isAkamaiHost(it) &&
+                    !isUnsuitableMirrorHost(it, proxyHost)
+            }
+        }.distinct().take(32).toList()
 
     fun getEffectiveCdnPool(config: AcceleratorConfig): List<String> {
-        val userList = normalizeCustomCdnPool(config.customCdnPool)
+        val userList = if (config.customCdnPool.isNullOrEmpty()) emptyList() else {
+            normalizeCustomCdnPool(config.customCdnPool, resolveProxyHost(config))
+        }
         val basePool = if (userList.isNotEmpty()) userList else {
             if (isOverseasEnvironment()) OVERSEAS_CANDIDATE_POOL else MAINLAND_CANDIDATE_POOL
         }

@@ -118,7 +118,8 @@ internal data class BtrCandidatePlan(
     val isRelay: Boolean,
     val isDirectUpos: Boolean,
     val hasMultiSource: Boolean,
-    val synthesizedUrls: Set<String>
+    val synthesizedUrls: Set<String>,
+    val authFallbackUrl: String?
 )
 
 object BtrSessionManager {
@@ -175,7 +176,7 @@ object BtrSessionManager {
     ): String {
         cleanupStaleSessions()
         val id = UUID.randomUUID().toString().replace("-", "")
-        val plan = buildCandidatePlan(primaryUrl, backupUrls, config, isEpisode)
+        val plan = buildCandidatePlan(primaryUrl, backupUrls, config, isEpisode, originalUrl)
         val referer = if (isEpisode) BANGUMI_REFERER else DEFAULT_REFERER
         val session = BtrMediaSession(
             sessionId = id,
@@ -226,7 +227,8 @@ object BtrSessionManager {
         primaryUrl: String,
         backupUrls: List<String> = emptyList(),
         config: AcceleratorConfig? = null,
-        isEpisode: Boolean = false
+        isEpisode: Boolean = false,
+        originalUrl: String = primaryUrl
     ): BtrCandidatePlan {
         val uri = BiliAcceleratorCore.parseUri(primaryUrl)
         val primaryHost = BiliAcceleratorCore.cleanHost(uri?.host).lowercase()
@@ -237,15 +239,17 @@ object BtrSessionManager {
                 uri.path.contains("/upgcxcode/") &&
                 BiliAcceleratorCore.isBiliCdnHost(primaryHost) &&
                 !BiliAcceleratorCore.isAkamaiHost(primaryHost)
-        val safeExplicitBackups = backupUrls
+        val sameMediaBackups = backupUrls.asSequence()
             .filter { BtrHttpSafety.isAllowedUpstreamUrl(it) && it != primaryUrl }
             .filter { !BiliAcceleratorCore.isLiveMediaUrl("", it) &&
                 !BiliAcceleratorCore.hasDrmSignal(BiliAcceleratorCore.unwrapRelayUrl(it).orEmpty()) &&
                 !BiliAcceleratorCore.isEpisodePreview(BiliAcceleratorCore.unwrapRelayUrl(it).orEmpty()) }
             .filter { identity != null && BiliAcceleratorCore.mediaIdentity(it) == identity }
+            .distinct()
+            .toList()
+        val safeExplicitBackups = sameMediaBackups
             .filter { BiliAcceleratorCore.isRelayUrl(it) == isRelay }
             .filter { isRelay || isSameRegion(primaryHost, it) }
-            .distinct()
         val synthesized = if (isRelay) {
             synthesizeRelayWrapperBackups(primaryUrl, config)
         } else if (safeExplicitBackups.isEmpty()) {
@@ -254,6 +258,19 @@ object BtrSessionManager {
             emptyList()
         }
         val poolLimit = config?.btrCdnPoolSize?.coerceIn(1, 32)?.minus(1) ?: 8
+        val authFallbackUrl = if (poolLimit > 0 && originalUrl != primaryUrl &&
+            BiliAcceleratorCore.isRelayWrapper(primaryUrl) && identity != null &&
+            BiliAcceleratorCore.mediaIdentity(originalUrl) == identity
+        ) {
+            val originalHost = BiliAcceleratorCore.unwrapRelayUrl(originalUrl)?.let(::cleanHost).orEmpty()
+            val originalFallback = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl)
+            val configuredRelay = config?.let(BiliAcceleratorCore::resolveProxyHost)
+            sameMediaBackups.firstOrNull { candidate ->
+                candidate != originalFallback && isSameRegion(originalHost, candidate) &&
+                    !BiliAcceleratorCore.isUnsuitableMirrorHost(cleanHost(candidate), configuredRelay) &&
+                    BiliAcceleratorCore.safeDirectFallbackUrl(candidate) == candidate
+            }
+        } else null
         val finalBackups = (safeExplicitBackups + synthesized)
             .filter { BtrHttpSafety.isAllowedUpstreamUrl(it) && it != primaryUrl }
             .filter { BiliAcceleratorCore.isRelayUrl(it) == isRelay }
@@ -271,7 +288,8 @@ object BtrSessionManager {
             isRelay = isRelay,
             isDirectUpos = isDirectUpos,
             hasMultiSource = candidateHosts.size >= 2,
-            synthesizedUrls = finalBackups.filterNot { it in safeExplicitBackups }.toSet()
+            synthesizedUrls = finalBackups.filterNot { it in safeExplicitBackups }.toSet(),
+            authFallbackUrl = authFallbackUrl
         )
     }
 
@@ -295,7 +313,7 @@ object BtrSessionManager {
         val identity = BiliAcceleratorCore.mediaIdentity(current.primaryUrl) ?: return
         if (backups.none { BiliAcceleratorCore.mediaIdentity(it) == identity }) return
 
-        val plan = buildCandidatePlan(current.primaryUrl, backups, current.config, current.isEpisode)
+        val plan = buildCandidatePlan(current.primaryUrl, backups, current.config, current.isEpisode, current.originalUrl)
         current.candidatePlan = plan
         current.backupUrls = plan.backupUrls
     }
@@ -367,6 +385,8 @@ object BtrSessionManager {
         }
 
         val host = BiliAcceleratorCore.cleanHost(uri.host).lowercase()
+        val proxyHost = config?.let(BiliAcceleratorCore::resolveProxyHost)
+        if (BiliAcceleratorCore.isUnsuitableMirrorHost(host, proxyHost)) return emptyList()
         val isAkamai = host.endsWith(".akamaized.net")
         val isRegionalPgcHost = host.contains("bstar") ||
                 host.contains("cn-hk-eq") ||
@@ -388,7 +408,7 @@ object BtrSessionManager {
         } else {
             BiliAcceleratorCore.MAINLAND_CANDIDATE_POOL
         }
-        val customPool = BiliAcceleratorCore.normalizeCustomCdnPool(config?.customCdnPool.orEmpty())
+        val customPool = BiliAcceleratorCore.normalizeCustomCdnPool(config?.customCdnPool, proxyHost)
         val candidateList = customPool.ifEmpty { defaultPool }
         if (candidateList.isEmpty()) return emptyList()
 
