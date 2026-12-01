@@ -10,8 +10,8 @@ android {
     namespace = "io.github.jh_mmm.biliaccelerator"
     compileSdk = 36
 
-    val appVersionCode = 209
-    val appVersionName = "2.0.0-fork.1.8"
+    val appVersionCode = 210
+    val appVersionName = "2.0.0-fork.1.9"
 
     defaultConfig {
         applicationId = "io.github.jh_mmm.biliaccelerator"
