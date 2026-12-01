@@ -508,7 +508,7 @@ class BtrProxyResponseTest {
     }
 
     @Test
-    fun interruptedChunkResumesOnlyItsMissingTailWithMatchingStrongTag() {
+    fun alternateCdnFetchesTheWholeChunkEvenWithTheSameStrongTag() {
         val tag = "\"signed-representation\""
         val data = ByteArray(131_080) { (it % 241).toByte() }
         val requests = mutableListOf<Request>()
@@ -520,8 +520,8 @@ class BtrProxyResponseTest {
             else rangedResponse(request, data).newBuilder().header("ETag", tag).build()
         })
         assertArrayEquals(data.copyOfRange(4, 131_076), result.body)
-        assertEquals(listOf("bytes=4-131075", "bytes=65540-131075"), requests.map { it.header("Range") })
-        assertEquals(tag, requests.last().header("If-Range"))
+        assertEquals(listOf("bytes=4-131075", "bytes=4-131075"), requests.map { it.header("Range") })
+        assertNull(requests.last().header("If-Range"))
     }
 
     @Test
@@ -591,7 +591,7 @@ class BtrProxyResponseTest {
     }
 
     @Test
-    fun differentTagRestartsWholeChunkBeforeUsingAnAlternateResponse() {
+    fun differentTagOnAlternateCdnAlsoStartsWithTheWholeChunk() {
         val data = ByteArray(131_080) { (it % 241).toByte() }
         val requests = mutableListOf<Request>()
         val session = session(primary, listOf(backup))
@@ -602,8 +602,100 @@ class BtrProxyResponseTest {
             else rangedResponse(request, data).newBuilder().header("ETag", "\"other\"").build()
         })
         assertArrayEquals(data.copyOfRange(4, 131_076), result.body)
-        assertEquals(listOf("bytes=4-131075", "bytes=65540-131075", "bytes=4-131075"), requests.map { it.header("Range") })
+        assertEquals(listOf("bytes=4-131075", "bytes=4-131075"), requests.map { it.header("Range") })
         assertNull(requests.last().header("If-Range"))
+    }
+
+    @Test
+    fun foreignChunkWithMatchingTagCannotOverwriteTheSavedPrefix() {
+        val primaryUrl = primary.replace("mirrorali", "resume-origin")
+        val backupUrl = primaryUrl.replace("resume-origin", "resume-alternate")
+        val tag = "\"reused-tag\""
+        val original = ByteArray(131_080) { it.toByte() }
+        val foreign = ByteArray(original.size) { (original[it] + 1).toByte() }
+        val media = session(primaryUrl, listOf(backupUrl))
+        media.totalLength = original.size.toLong()
+        val calls = mutableListOf<Request>()
+
+        val result = run(media, "bytes=4-131075") {
+            calls.add(it)
+            when {
+                it.url.toString() == backupUrl -> rangedResponse(it, foreign).newBuilder().header("ETag", tag).build()
+                it.header("If-Range") == null -> interrupted(it, original, tag)
+                else -> rangedResponse(it, original).newBuilder().header("ETag", tag).build()
+            }
+        }
+        assertArrayEquals(original.copyOfRange(4, 131_076), result.body)
+        assertEquals(listOf(primaryUrl, backupUrl, primaryUrl), calls.map { it.url.toString() })
+        assertEquals(listOf("bytes=4-131075", "bytes=4-131075", "bytes=65540-131075"), calls.map { it.header("Range") })
+        assertNull(calls[1].header("If-Range"))
+        assertEquals(tag, calls[2].header("If-Range"))
+    }
+
+    @Test
+    fun changedRedirectTargetCannotFinishAnOldResourceTail() {
+        val origin = primary.replace("mirrorali", "resume-redirect")
+        val first = origin.replace("resume-redirect", "resume-edge-a")
+        val second = origin.replace("resume-redirect", "resume-edge-b")
+        val data = ByteArray(131_080) { it.toByte() }
+        val tag = "\"redirect-tag\""
+        val media = session(origin, maxNodes = 1)
+        media.totalLength = data.size.toLong()
+
+        val result = run(media, "bytes=4-131075") {
+            when (it.url.toString()) {
+                origin -> response(it, 302, location = if (it.header("If-Range") == null) first else second)
+                first -> interrupted(it, data, tag)
+                else -> rangedResponse(it, data).newBuilder().header("ETag", tag).build()
+            }
+        }
+        assertEquals("HTTP/1.1 502 Bad Gateway", result.status)
+        assertEquals(0, result.body.size)
+    }
+
+    @Test(timeout = 6500)
+    fun cachedRangeRequestStopsWaitingWhenBothCdnSlotsStayOccupied() {
+        val a = primary.replace("mirrorali", "chunk-slots-a")
+        val b = a.replace("chunk-slots-a", "chunk-slots-b")
+        BtrCallRegistry().open("held-cached-range-hosts").use { holder ->
+            val leases = listOf(a, b).flatMap { url ->
+                List(4) { requireNotNull(BtrHttpClient.acquireHost(url.toHttpUrl().host, false, holder, wait = false)) }
+            }
+            try {
+                val media = session(a, listOf(b))
+                media.totalLength = 100
+                val result = run(media, "bytes=1-9") { error("All upstream slots are held") }
+                assertEquals("HTTP/1.1 502 Bad Gateway", result.status)
+                assertNull(BtrSessionManager.activeDirectFallback(media.originalUrl))
+            } finally {
+                leases.forEach { it.close() }
+            }
+        }
+    }
+
+    @Test(timeout = 4500)
+    fun saturatedDirectFallbackReturnsToAnAvailableRelay() {
+        val direct = primary.replace("mirrorali", "held-direct-fallback")
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", direct)
+        val media = session(relay, original = direct, maxNodes = 1)
+        val data = byteArrayOf(9)
+        BtrCallRegistry().open("held-direct-fallback-host").use { holder ->
+            val leases = List(4) {
+                requireNotNull(BtrHttpClient.acquireHost(direct.toHttpUrl().host, false, holder, wait = false))
+            }
+            try {
+                media.armDirectFallback()
+                val result = run(media, "bytes=0-0") {
+                    assertEquals(relay, it.url.toString())
+                    rangedResponse(it, data)
+                }
+                assertEquals("HTTP/1.1 206 Partial Content", result.status)
+                assertArrayEquals(data, result.body)
+            } finally {
+                media.clearDirectFallback()
+                leases.forEach { it.close() }
+            }
+        }
     }
 
     private fun interrupted(request: Request, content: ByteArray, tag: String): Response {

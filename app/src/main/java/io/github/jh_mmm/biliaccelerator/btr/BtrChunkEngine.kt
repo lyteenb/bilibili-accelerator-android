@@ -15,6 +15,7 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.ProtocolException
 import java.util.ArrayDeque
@@ -43,6 +44,8 @@ object BtrChunkEngine {
     private const val VIDEO_PROBE_BYTES = 128 * 1024
     private const val AUDIO_PROBE_BYTES = 64 * 1024
     private val probeSlotWaitNanos = TimeUnit.SECONDS.toNanos(2)
+    private val chunkSlotWaitNanos = TimeUnit.SECONDS.toNanos(5)
+    private val slotRetryIntervalNanos = TimeUnit.MILLISECONDS.toNanos(35)
     private const val PROBE_ROUTE_TIMEOUT_MS = 7_000L
     private const val MAX_PREFETCH_CHUNKS = 16
     private const val MAX_MEMORY_PREFETCH_BYTES = 8 * 1024 * 1024L
@@ -257,6 +260,8 @@ object BtrChunkEngine {
             failures.getAndUpdate { it or reason.bit }
         }
 
+        fun hasFailure(reason: RouteFailure): Boolean = failures.get() and reason.bit != 0
+
         fun recordForbidden(url: String) {
             forbiddenRoutes.add(url)
         }
@@ -272,7 +277,8 @@ object BtrChunkEngine {
         NETWORK(4, "network"),
         RANGE(8, "range"),
         INVALID(16, "invalid"),
-        PROBE_TIMEOUT(32, "probe_timeout")
+        PROBE_TIMEOUT(32, "probe_timeout"),
+        SLOT_BUSY(64, "slots_busy")
     }
 
     private fun failBeforeResponse(
@@ -375,7 +381,7 @@ object BtrChunkEngine {
                 writeHeaders(out, 200, "OK", session.contentType, length, null, true, source.trace)
                 return
             }
-            val result = firstAvailableRoute(source, fallbackCandidates) { url ->
+            val result = firstAvailableRoute(source, orderedUrls(fallbackCandidates, session)) { url ->
                 pipeUpstream(source, url, BtrRangeRequest.Full, head = true, out, waitForHost = false)
                     .takeUnless { it == PipeResult.FAILED_BEFORE_RESPONSE }
             }
@@ -428,7 +434,9 @@ object BtrChunkEngine {
                     PipeResult.FAILED_AFTER_RESPONSE -> return
                     PipeResult.FAILED_BEFORE_RESPONSE -> Unit
                 }
-            } else if (safeFallback != null && safeFallback != attemptedDirect && !session.isUrlRejected(safeFallback)) {
+            } else if (safeFallback != null && safeFallback != attemptedDirect &&
+                !session.isUrlRejected(safeFallback) && !source.hasFailure(RouteFailure.SLOT_BUSY)
+            ) {
                 BtrSessionManager.recordDirectFallback(session.originalUrl)
             }
             // An untried, busy or previously rejected candidate cannot prove an authentication failure.
@@ -572,7 +580,9 @@ object BtrChunkEngine {
                         if (!source.stream.isClosed) {
                             DebugEventBuffer.recordLazy("BTR") { "chunk_failed index=$delivered" }
                             val fallback = source.session.safeFallbackUrl
-                            if (fallback != null && fallback != source.excludedFallbackUrl && !source.session.isUrlRejected(fallback)) {
+                            if (fallback != null && fallback != source.excludedFallbackUrl &&
+                                !source.session.isUrlRejected(fallback) && !source.hasFailure(RouteFailure.SLOT_BUSY)
+                            ) {
                                 BtrSessionManager.recordDirectFallback(source.session.originalUrl)
                             }
                         }
@@ -670,11 +680,12 @@ object BtrChunkEngine {
 
     private inline fun <T : Any> firstAvailableRoute(
         source: SourceRequest,
-        urls: List<String>,
+        orderedRoutes: List<String>,
         deadlineNanos: Long? = null,
+        slotWaitNanos: Long = probeSlotWaitNanos,
         attempt: (String) -> T?
     ): T? {
-        val waiting = orderedUrls(urls, source.session).toMutableList()
+        val waiting = orderedRoutes.toMutableList()
         var waitStarted: Long? = null
         while (waiting.isNotEmpty() && !source.stream.isClosed) {
             val candidates = waiting.iterator()
@@ -690,8 +701,14 @@ object BtrChunkEngine {
             if (waiting.isEmpty() || source.stream.isClosed) break
             val now = System.nanoTime()
             val start = waitStarted ?: now.also { waitStarted = it }
-            if (now - start >= probeSlotWaitNanos) break
-            Thread.sleep(35)
+            val remaining = slotWaitNanos - (now - start)
+            if (remaining <= 0L) {
+                source.recordFailure(RouteFailure.SLOT_BUSY)
+                break
+            }
+            val available = minOf(remaining, deadlineNanos?.minus(now) ?: Long.MAX_VALUE)
+            if (available <= 0L) break
+            TimeUnit.NANOSECONDS.sleep(minOf(available, slotRetryIntervalNanos))
         }
         return null
     }
@@ -713,7 +730,7 @@ object BtrChunkEngine {
         val client = if (source.session.isAudio) BtrHttpClient.audioStreamClient else BtrHttpClient.probeClient
         val attemptNanos = TimeUnit.MILLISECONDS.toNanos(source.probeTimeoutMs)
         val roundDeadline = System.nanoTime() + 2 * attemptNanos
-        return firstAvailableRoute(source, urls, roundDeadline) { url ->
+        return firstAvailableRoute(source, orderedUrls(urls, source.session), roundDeadline) { url ->
             var writing = false
             try {
                 val routeDeadline = minOf(roundDeadline, System.nanoTime() + attemptNanos)
@@ -821,6 +838,10 @@ object BtrChunkEngine {
                 markHealthy(url)
                 PipeResult.COMPLETE
             }
+        } catch (error: RouteBusy) {
+            if (!waitForHost) throw error
+            source.recordFailure(RouteFailure.SLOT_BUSY)
+            PipeResult.FAILED_BEFORE_RESPONSE
         } catch (error: IOException) {
             if (writing) {
                 source.trace?.result(writeFailure(error, source.stream))
@@ -863,19 +884,23 @@ object BtrChunkEngine {
         val bytes = ByteArray(length)
         var received = 0
             private set
-        private var validator: String? = null
+        data class Resume(val route: String, val resource: HttpUrl, val tag: String)
 
-        fun resumeTag(): String? = validator?.takeIf { received in 32 * 1024 until bytes.size }
+        private var validator: Resume? = null
 
-        fun read(response: Response, tag: String?, offset: Int): Boolean {
+        fun resume(): Resume? = validator?.takeIf { received in 32 * 1024 until bytes.size }
+
+        fun read(response: Response, route: String, tag: String?, offset: Int): Boolean {
             val body = response.body ?: return false
             val expected = bytes.size - offset
             val declared = body.contentLength()
             if (declared >= 0L && declared != expected.toLong()) return false
 
-            received = offset
-            validator = tag
             val input = body.byteStream()
+            val savedPrefix = if (offset == 0 && resume() != null) received else offset
+            if (savedPrefix > offset && !matchesSavedPrefix(input, savedPrefix)) return false
+            received = savedPrefix
+            validator = tag?.let { Resume(route, response.request.url, it) }
             while (received < bytes.size) {
                 val count = input.read(bytes, received, bytes.size - received)
                 if (count < 0) throw EOFException("Truncated upstream range")
@@ -885,6 +910,20 @@ object BtrChunkEngine {
             received = 0
             validator = null
             return false
+        }
+
+        private fun matchesSavedPrefix(input: InputStream, length: Int): Boolean {
+            val scratch = ByteArray(minOf(8192, length))
+            var matched = 0
+            while (matched < length) {
+                val count = input.read(scratch, 0, minOf(scratch.size, length - matched))
+                if (count < 0) throw EOFException("Truncated alternate range prefix")
+                for (i in 0 until count) {
+                    if (scratch[i] != bytes[matched + i]) return false
+                }
+                matched += count
+            }
+            return true
         }
     }
 
@@ -902,109 +941,70 @@ object BtrChunkEngine {
         val client = if (source.session.isAudio) BtrHttpClient.audioClient else BtrHttpClient.client
         val fallback = source.session.safeFallbackUrl?.takeUnless { it == source.excludedFallbackUrl || it in urls }
         val buffer = ChunkBuffer((end - start + 1).toInt())
-        var interruptedRoute: String? = null
-
-        fun download(url: String, waitForHost: Boolean, resumeOnly: Boolean = false): DownloadedChunk? {
+        fun download(url: String, resume: ChunkBuffer.Resume? = null): DownloadedChunk? {
             if (source.stream.isClosed || source.session.isUrlRejected(url) ||
                 isHostPenalized(extractHostname(url))
             ) return null
             if ((url in synthesized || url == fallback) &&
-                !verifyCandidate(source, url, sample, client, waitForHost)
+                !verifyCandidate(source, url, sample, client)
             ) return null
 
-            var tag = buffer.resumeTag()
-            if (resumeOnly && tag == null) return null
-            var restartWhole: Boolean
-            do {
-                restartWhole = false
-                val prefix = if (tag == null) 0 else buffer.received
-                val actualStart = start + prefix
-                val request = request(source, url, "bytes=$actualStart-$end").let { base ->
-                    val validator = tag
-                    if (validator == null) base else base.newBuilder().header("If-Range", validator).build()
-                }
-                var readingBody = false
-                try {
-                    val result = execute(source, client, request, waitForHost) { response, begin ->
-                        val rangeMatches = matchesChunkRange(response, actualStart, end, total)
-                        val responseTag = strongEtag(response)
-                        if (tag != null && (response.code == 200 || response.code == 412 || response.code == 416 ||
-                                (response.code == 206 && (!rangeMatches || responseTag != tag)))
-                        ) {
-                            // The node uses a different validator or ignored If-Range.
-                            // Fetch this piece from its beginning before accepting any of its bytes.
-                            restartWhole = true
-                            return@execute null
-                        }
-                        if (response.code != 206) {
-                            handleStatus(source, url, response)
-                            if (response.code == 200) rejectUrl(source, url, "chunk_range_ignored")
-                            return@execute null
-                        }
-                        readingBody = rangeMatches
-                        if (!rangeMatches || !buffer.read(response, responseTag, prefix)) {
-                            rejectUrl(source, url, "chunk_body_invalid")
-                            return@execute null
-                        }
-                        val elapsed = System.nanoTime() - begin
-                        source.session.routeMetrics.record(url, buffer.bytes.size - prefix, elapsed)
-                        markHealthy(url)
-                        if (url == fallback) source.session.armDirectFallback()
-                        if (prefix > 0) source.trace?.resumed()
-                        DownloadedChunk(buffer.bytes, response.request.url.host, TimeUnit.NANOSECONDS.toMillis(elapsed))
+            val prefix = if (resume == null) 0 else buffer.received
+            val actualStart = start + prefix
+            val request = request(source, url, "bytes=$actualStart-$end").let { base ->
+                if (resume == null) base else base.newBuilder().header("If-Range", resume.tag).build()
+            }
+            var readingBody = false
+            return try {
+                execute(source, client, request, waitForHost = false) { response, begin ->
+                    val rangeMatches = matchesChunkRange(response, actualStart, end, total)
+                    val responseTag = strongEtag(response)
+                    if (resume != null && (response.code == 200 || response.code == 412 || response.code == 416 ||
+                            (response.code == 206 && (!rangeMatches || responseTag != resume.tag ||
+                                response.request.url != resume.resource)))
+                    ) {
+                        // A validator is only reusable on the resource that supplied the prefix.
+                        return@execute null
                     }
-                    if (!restartWhole || resumeOnly) return result
-                    tag = null
-                } catch (error: IOException) {
-                    if (readingBody && !source.stream.isClosed) {
-                        if (buffer.resumeTag() != null) {
-                            interruptedRoute = url
-                            source.trace?.interrupted()
-                        } else {
-                            interruptedRoute = null
-                            rejectUrl(source, url, "chunk_body_interrupted")
-                        }
+                    if (response.code != 206) {
+                        handleStatus(source, url, response)
+                        if (response.code == 200) rejectUrl(source, url, "chunk_range_ignored")
+                        return@execute null
+                    }
+                    readingBody = rangeMatches
+                    if (!rangeMatches || !buffer.read(response, url, responseTag, prefix)) {
+                        rejectUrl(source, url, "chunk_body_invalid")
+                        return@execute null
+                    }
+                    val elapsed = System.nanoTime() - begin
+                    source.session.routeMetrics.record(url, buffer.bytes.size - prefix, elapsed)
+                    markHealthy(url)
+                    if (url == fallback) source.session.armDirectFallback()
+                    if (prefix > 0) source.trace?.resumed()
+                    DownloadedChunk(buffer.bytes, response.request.url.host, TimeUnit.NANOSECONDS.toMillis(elapsed))
+                }
+            } catch (error: IOException) {
+                if (readingBody && !source.stream.isClosed) {
+                    if (buffer.resume() != null) {
+                        source.trace?.interrupted()
                     } else {
-                        handleNetworkError(source, url, error)
+                        rejectUrl(source, url, "chunk_body_interrupted")
                     }
-                    return null
+                } else {
+                    handleNetworkError(source, url, error)
                 }
-            } while (restartWhole)
-            return null
+                null
+            }
         }
 
-        // A queued request for a saturated node must not tie up a worker while
-        // a different signed candidate has room.
-        val deferred = mutableListOf<String>()
-        for (url in ordered) {
-            if (source.stream.isClosed) return null
-            try {
-                download(url, waitForHost = false)?.let { return it }
-            } catch (_: RouteBusy) {
-                deferred.add(url)
-            }
-        }
-        while (deferred.size > 1 && !source.stream.isClosed) {
-            val waiting = deferred.iterator()
-            while (waiting.hasNext()) {
-                try {
-                    download(waiting.next(), waitForHost = false)?.let { return it }
-                    waiting.remove()
-                } catch (_: RouteBusy) {
-                    // A different host can release its slot first.
-                }
-            }
-            if (deferred.size > 1) Thread.sleep(35)
-        }
-        for (url in deferred + listOfNotNull(fallback)) {
-            if (source.stream.isClosed) return null
-            download(url, waitForHost = true)?.let { return it }
-        }
-        // Preserve the partial bytes through alternate-route attempts. If none
-        // succeeds, give the interrupted route one validated tail request.
-        val retry = interruptedRoute ?: return null
-        return firstAvailableRoute(source, listOf(retry)) { url ->
-            download(url, waitForHost = false, resumeOnly = true)
+        // Busy routes share a bounded wait. A ready alternate can serve a whole, prefix-checked chunk.
+        firstAvailableRoute(source, ordered + listOfNotNull(fallback), slotWaitNanos = chunkSlotWaitNanos) { url ->
+            download(url)
+        }?.let { return it }
+
+        val resume = buffer.resume() ?: return null
+        return firstAvailableRoute(source, listOf(resume.route)) { url ->
+            download(url, resume)
         }
     }
 
@@ -1012,19 +1012,18 @@ object BtrChunkEngine {
         source: SourceRequest,
         url: String,
         sample: BtrMediaSample?,
-        client: OkHttpClient,
-        waitForHost: Boolean
+        client: OkHttpClient
     ): Boolean {
         if (sample == null || sample.bytes.size < 4096) return false
         val session = source.session
         if (session.verifiedCandidates[url] === sample) return true
         val slot = session.verificationSlot(url)
         return try {
-            if (!BtrHttpClient.acquireSlot(slot, source.stream, waitForHost)) throw RouteBusy()
+            if (!BtrHttpClient.acquireSlot(slot, source.stream, wait = false)) throw RouteBusy()
             try {
                 if (session.verifiedCandidates[url] === sample) return true
                 if (session.isUrlRejected(url) || isHostPenalized(extractHostname(url))) return false
-                execute(source, client, request(source, url, "bytes=${sample.start}-${sample.end}"), waitForHost) { response, _ ->
+                execute(source, client, request(source, url, "bytes=${sample.start}-${sample.end}"), waitForHost = false) { response, _ ->
                     if (response.code != 206) {
                         handleStatus(source, url, response)
                         if (response.code == 200) rejectUrl(source, url, "candidate_range_ignored")

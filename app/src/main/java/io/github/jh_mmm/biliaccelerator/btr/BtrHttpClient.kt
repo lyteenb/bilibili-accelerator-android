@@ -12,6 +12,8 @@ import java.util.concurrent.TimeUnit
 
 internal object BtrHttpClient {
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
+    private val slotWaitNanos = TimeUnit.SECONDS.toNanos(2)
+    private val slotPollNanos = TimeUnit.MILLISECONDS.toNanos(100)
     private data class HostSlots(val permits: Semaphore, var users: Int = 0)
     private val hostSlots = mutableMapOf<Pair<String, Boolean>, HostSlots>()
 
@@ -71,9 +73,14 @@ internal object BtrHttpClient {
     }
 
     fun acquireSlot(slot: Semaphore, stream: BtrCallRegistry.Stream, wait: Boolean): Boolean {
+        if (stream.isClosed) throw IOException("Stream canceled")
+        if (!wait) return slot.tryAcquire(0L, TimeUnit.NANOSECONDS)
+
+        val deadline = System.nanoTime() + slotWaitNanos
         while (!stream.isClosed) {
-            if (slot.tryAcquire(if (wait) 100L else 0L, TimeUnit.MILLISECONDS)) return true
-            if (!wait) return false
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) return false
+            if (slot.tryAcquire(minOf(remaining, slotPollNanos), TimeUnit.NANOSECONDS)) return true
         }
         throw IOException("Stream canceled")
     }
