@@ -114,7 +114,7 @@ internal object BtrHttpSafety {
 }
 
 /**
- * Strict, bounded HTTP/1.1 request parser for the loopback proxy.
+ * Bounded HTTP/1.x request parser for the loopback proxy.
  *
  * java.io.BufferedReader.readLine() has no size cap; a local process
  * could otherwise force the Bilibili process to allocate arbitrarily large
@@ -136,7 +136,9 @@ internal object BoundedHttpRequestParser {
         }
 
         val parts = requestLine.split(' ', limit = 3)
-        if (parts.size < 2) throw IllegalArgumentException("Malformed request line")
+        if (parts.size != 3 || (parts[2] != "HTTP/1.0" && parts[2] != "HTTP/1.1")) {
+            throw IllegalArgumentException("Malformed request line")
+        }
         val method = parts[0].uppercase()
         if (method != "GET" && method != "HEAD") {
             throw IllegalArgumentException("Unsupported method: $method")
@@ -149,12 +151,11 @@ internal object BoundedHttpRequestParser {
         while (true) {
             val line = readLineLimited(buffered, MAX_HEADER_LINE_BYTES)
                 ?: throw IllegalArgumentException("Unexpected EOF in headers")
-            if (line.isEmpty()) break
-
             totalHeaderBytes += line.length + 2
             if (totalHeaderBytes > MAX_TOTAL_HEADER_BYTES) {
                 throw HttpRequestTooLargeException("Headers exceed total limit")
             }
+            if (line.isEmpty()) break
             if (++headerCount > MAX_HEADERS) {
                 throw HttpRequestTooLargeException("Too many headers")
             }
@@ -169,6 +170,9 @@ internal object BoundedHttpRequestParser {
             if (value.any { it != '\t' && it.isISOControl() }) {
                 throw IllegalArgumentException("Control character in header")
             }
+            if (name == "range" && name in headers) {
+                throw IllegalArgumentException("Duplicate Range header")
+            }
             headers[name] = value
         }
 
@@ -177,20 +181,21 @@ internal object BoundedHttpRequestParser {
 
     private fun readLineLimited(input: InputStream, maxBytes: Int): String? {
         val output = ByteArrayOutputStream(minOf(maxBytes, 256))
-        var sawAny = false
-        var wireBytes = 0
         while (true) {
             val value = input.read()
             if (value == -1) {
-                if (!sawAny) return null
+                if (output.size() == 0) return null
+                throw IllegalArgumentException("Unexpected EOF in HTTP line")
+            }
+            if (value == '\n'.code) break
+            if (value == '\r'.code) {
+                if (input.read() != '\n'.code) throw IllegalArgumentException("Invalid HTTP line ending")
                 break
             }
-            sawAny = true
-            if (value == '\n'.code) break
-            if (++wireBytes > maxBytes + 1 || (wireBytes == maxBytes + 1 && value != '\r'.code)) {
+            if (output.size() >= maxBytes) {
                 throw HttpRequestTooLargeException("HTTP line exceeds $maxBytes bytes")
             }
-            if (value != '\r'.code) output.write(value)
+            output.write(value)
         }
         return String(output.toByteArray(), Charsets.US_ASCII)
     }

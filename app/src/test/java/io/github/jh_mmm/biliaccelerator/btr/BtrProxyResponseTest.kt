@@ -401,6 +401,51 @@ class BtrProxyResponseTest {
     }
 
     @Test
+    fun explicitBackupCannotSupplyChunksBeforeMatchingTheOriginalSample() {
+        val primaryUrl = primary.replace("mirrorali", "sample-origin")
+        val backupUrl = primaryUrl.replace("sample-origin", "sample-alternate")
+        val data = ByteArray(300_000) { (it % 251).toByte() }
+        val backupRequests = ConcurrentLinkedQueue<String>()
+        val result = run(session(primaryUrl, listOf(backupUrl), maxNodes = 2)) { request ->
+            val range = request.header("Range").orEmpty()
+            when {
+                request.url.toString() == backupUrl -> {
+                    backupRequests.add(range)
+                    rangedResponse(request, ByteArray(data.size))
+                }
+                range == "bytes=0-131071" -> rangedResponse(request, data)
+                else -> response(request, 403)
+            }
+        }
+
+        assertArrayEquals(data.copyOfRange(0, 131_072), result.body)
+        assertEquals(listOf("bytes=0-65535"), backupRequests.toList())
+    }
+
+    @Test
+    fun matchingExplicitBackupIsVerifiedOnceAndServesRemainingChunks() {
+        val primaryUrl = primary.replace("mirrorali", "matching-origin")
+        val backupUrl = primaryUrl.replace("matching-origin", "matching-alternate")
+        val data = ByteArray(500_000) { (it % 251).toByte() }
+        val backupRequests = ConcurrentLinkedQueue<String>()
+        val result = run(session(primaryUrl, listOf(backupUrl), maxNodes = 2)) { request ->
+            val range = request.header("Range").orEmpty()
+            when {
+                request.url.toString() == backupUrl -> {
+                    backupRequests.add(range)
+                    rangedResponse(request, data)
+                }
+                range == "bytes=0-131071" -> rangedResponse(request, data)
+                else -> response(request, 403)
+            }
+        }
+
+        assertArrayEquals(data, result.body)
+        assertEquals(1, backupRequests.count { it == "bytes=0-65535" })
+        assertTrue(backupRequests.size > 2)
+    }
+
+    @Test
     fun synthesizedMirrorCannotSupplyChunksBeforeMatchingTheOriginalSample() {
         val data = ByteArray(900_000) { (it % 251).toByte() }
         val calls = ConcurrentLinkedQueue<Request>()

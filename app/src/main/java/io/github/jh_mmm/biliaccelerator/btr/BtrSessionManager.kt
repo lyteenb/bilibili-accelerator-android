@@ -44,7 +44,6 @@ data class BtrMediaSession(
     }
     @Volatile internal var candidatePlan: BtrCandidatePlan? = null
     @Volatile internal var sample: BtrMediaSample? = null
-    internal val verifiedCandidates = ConcurrentHashMap<String, BtrMediaSample>()
     internal val routeMetrics = BtrRouteMetrics()
     private val verificationSlots = Array(16) { Semaphore(1, true) }
 
@@ -56,19 +55,25 @@ data class BtrMediaSession(
     }
 
     @Synchronized
-    internal fun cacheSample(candidate: BtrMediaSample, type: String): BtrMediaSample {
+    internal fun cacheSample(candidate: BtrMediaSample, type: String, sourceUrl: String?): BtrMediaSample {
         val previous = sample
-        if (previous == null || previous.totalLength != candidate.totalLength ||
-            previous.bytes.size < candidate.bytes.size ||
-            (previous.start == candidate.start && previous.bytes.size == candidate.bytes.size &&
-                !previous.bytes.contentEquals(candidate.bytes))
+        val matching = previous?.takeIf {
+            it.totalLength == candidate.totalLength && it.start == candidate.start &&
+                it.bytes.contentEquals(candidate.bytes)
+        }
+        if (matching == null && (previous == null || previous.totalLength != candidate.totalLength ||
+                previous.bytes.size < candidate.bytes.size ||
+                (previous.start == candidate.start && previous.bytes.size == candidate.bytes.size))
         ) {
-            verifiedCandidates.clear()
             sample = candidate
         }
         contentType = type
         totalLength = candidate.totalLength
-        return sample ?: candidate
+
+        // A fresh response must check alternate sources against the bytes it is about to serve.
+        val reference = matching ?: candidate
+        sourceUrl?.let(reference::markVerified)
+        return reference
     }
 
     @Synchronized
@@ -378,21 +383,16 @@ object BtrSessionManager {
             else -> BiliAcceleratorCore.isOverseasEnvironment()
         }
 
-        val customPool = config?.customCdnPool
-            ?.filter { BiliAcceleratorCore.isBiliCdnHost(it) && !BiliAcceleratorCore.isAkamaiHost(it) }
-            ?.distinct()
-            .orEmpty()
-        val useCustomPool = customPool.isNotEmpty()
-        val candidateList = if (useCustomPool) {
-            BiliAcceleratorCore.getEffectiveCdnPool(config ?: return emptyList())
-        } else if (isOverseasStream) {
+        val defaultPool = if (isOverseasStream) {
             BiliAcceleratorCore.OVERSEAS_CANDIDATE_POOL
         } else {
             BiliAcceleratorCore.MAINLAND_CANDIDATE_POOL
         }
+        val customPool = BiliAcceleratorCore.normalizeCustomCdnPool(config?.customCdnPool.orEmpty())
+        val candidateList = customPool.ifEmpty { defaultPool }
         if (candidateList.isEmpty()) return emptyList()
 
-        val maxBackups = if (config != null) config.btrCdnPoolSize.coerceIn(1, candidateList.size) else 3
+        val maxBackups = config?.btrCdnPoolSize?.coerceIn(1, 32) ?: 3
 
         for (m in candidateList) {
             val cleanM = BiliAcceleratorCore.cleanHost(m).lowercase()

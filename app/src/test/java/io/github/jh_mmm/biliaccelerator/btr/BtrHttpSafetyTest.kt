@@ -97,6 +97,25 @@ class BtrHttpSafetyTest {
     }
 
     @Test
+    fun loopbackParserRejectsAmbiguousRangeAndMalformedRequestLines() {
+        val invalid = listOf(
+            "GET /stream/abc.m4s HTTP/1.1\r\nRange: bytes=0-8\r\nrange: bytes=9-12\r\n\r\n",
+            "GET /stream/abc.m4s HTTP/1.1\r\nRa\rnge: bytes=0-8\r\n\r\n",
+            "GET /stream/abc.m4s HTTP/2.0\r\n\r\n",
+            "GET /stream/abc.m4s HTTP/1.1\r\nRange: bytes=0-8"
+        )
+        for (raw in invalid) {
+            assertThrows(IllegalArgumentException::class.java) {
+                BoundedHttpRequestParser.parse(ByteArrayInputStream(raw.toByteArray(Charsets.US_ASCII)))
+            }
+        }
+
+        val valid = "HEAD /stream/abc.m4s HTTP/1.0\r\n\r\n"
+        val request = BoundedHttpRequestParser.parse(ByteArrayInputStream(valid.toByteArray(Charsets.US_ASCII)))
+        assertEquals("HEAD", request?.method)
+    }
+
+    @Test
     fun testBoundedRequestParserRejectsOversizedLine() {
         val raw = "GET /stream/abc.m4s HTTP/1.1\r\nX-Test: " + "x".repeat(9000) + "\r\n\r\n"
         assertThrows(HttpRequestTooLargeException::class.java) {

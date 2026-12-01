@@ -13,7 +13,6 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -128,11 +127,11 @@ object StatsManager {
 
     private val isInitialized = AtomicBoolean(false)
 
-    // 防抖异步持久化执行器，使用守护线程避免阻止进程退出
+    // Coalesce statistics writes in a fixed window, even during sustained playback.
     private val saveScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "StatsManager-SaveScheduler").apply { isDaemon = true }
     }
-    private var pendingSaveFuture: ScheduledFuture<*>? = null
+    private var saveScheduled = false
     private val saveLock = Any()
     private val statsLock = Any()
 
@@ -317,7 +316,7 @@ object StatsManager {
             hookStatus[safeKey] = mergeHookStatusEntry(hookStatus[safeKey], v)
         }
         io.github.jh_mmm.biliaccelerator.hook.HookStatusTracker.updateFromMap(hookStatus)
-        context?.let { scheduleDebouncedSave(it) }
+        context?.let { scheduleStatsSave(it) }
     }
 
     fun getLastHeartbeat(): Long = lastHeartbeat.get()
@@ -371,7 +370,7 @@ object StatsManager {
                 Log.w(TAG, "跳过异常统计条目: ${t.message}")
             }
         }
-        context?.let { scheduleDebouncedSave(it) }
+        context?.let { scheduleStatsSave(it) }
     }
 
     private fun recordSingleInternal(result: RewriteResult) {
@@ -384,12 +383,10 @@ object StatsManager {
         if (result.reason == BiliAcceleratorCore.SAFE_FALLBACK_REASON) {
             safeFallbackCount.incrementAndGet()
         }
-        DebugEventBuffer.record(
-            "ROUTE",
+        DebugEventBuffer.recordLazy("ROUTE") {
             "changed=${result.changed} reason=${result.reason} source=${BiliAcceleratorCore.formatHostForDisplay(result.originalHost)} " +
-                "target=${result.targetHost} pcdn=${result.isPcdn} mcdn=${result.isMcdn} btr=${result.isBtr} " +
-                "segment=${result.segmentKey.take(32)}"
-        )
+                "target=${result.targetHost} pcdn=${result.isPcdn} mcdn=${result.isMcdn} btr=${result.isBtr}"
+        }
 
         if (result.changed) {
             totalRewrites.incrementAndGet()
@@ -458,11 +455,13 @@ object StatsManager {
         }
     }
 
-    private fun scheduleDebouncedSave(context: Context) {
+    private fun scheduleStatsSave(context: Context) {
         val appContext = context.applicationContext ?: context
         synchronized(saveLock) {
-            pendingSaveFuture?.cancel(false)
-            pendingSaveFuture = saveScheduler.schedule({
+            if (saveScheduled) return
+            saveScheduled = true
+            saveScheduler.schedule({
+                synchronized(saveLock) { saveScheduled = false }
                 saveToPrefs(appContext)
             }, 1500L, TimeUnit.MILLISECONDS)
         }
@@ -497,10 +496,6 @@ object StatsManager {
 
     fun clearStats(context: Context) {
         ensureInitialized(context)
-        synchronized(saveLock) {
-            pendingSaveFuture?.cancel(false)
-            pendingSaveFuture = null
-        }
         synchronized(statsLock) {
             totalRequests.set(0)
             totalRewrites.set(0)

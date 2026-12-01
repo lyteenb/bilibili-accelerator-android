@@ -287,18 +287,8 @@ object PlayerHook {
             return null
         }
 
-        // The proxy may not have been started during PackageLoaded because the
-        // configuration provider was not reachable yet. Start it lazily once a
-        // resolved, enabled configuration reaches the player path.
-        if (!io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.isStarted) {
-            io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.start(
-                concurrency = config.btrConcurrency,
-                chunkSizeKb = config.btrChunkSizeKb,
-                autoConcurrency = config.btrAutoConcurrency,
-                autoChunkSize = config.btrAutoChunkSize
-            )
-        }
-        if (!io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.isStarted) {
+        val proxyPort = RemoteClient.ensureBtrProxyPort()
+        if (proxyPort <= 0) {
             io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.record(
                 "BTR",
                 "btr_skip reason=proxy_start_failed"
@@ -319,8 +309,7 @@ object PlayerHook {
         if (builderInstance != null) {
             io.github.jh_mmm.biliaccelerator.btr.BtrSessionManager.bindBuilderSession(builderInstance, sessionId)
         }
-        val proxyPort = io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.port
-        if (proxyPort <= 0) return null
+        if (io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.port != proxyPort) return null
         return "http://127.0.0.1:$proxyPort/stream/$sessionId.m4s"
     }
 

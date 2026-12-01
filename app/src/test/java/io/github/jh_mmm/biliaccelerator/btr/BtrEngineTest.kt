@@ -472,6 +472,24 @@ class BtrEngineTest {
     }
 
     @Test
+    fun customPoolFiltersRegionAndPrimaryBeforeApplyingNodeLimit() {
+        val primary = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/12345.m4s"
+        val config = AcceleratorConfig(
+            btrCdnPoolSize = 2,
+            customCdnPool = listOf(
+                "upos-sz-mirrorcosov.bilivideo.com",
+                "upos-sz-mirrorali.bilivideo.com",
+                "UPOS-SZ-MIRRORHW.BILIVIDEO.COM"
+            )
+        )
+
+        val plan = BtrSessionManager.buildCandidatePlan(primary, config = config)
+        assertTrue(plan.hasMultiSource)
+        val backups = BtrSessionManager.synthesizeCompatibleBackups(primary, config)
+        assertEquals(listOf(primary.replace("mirrorali", "mirrorhw")), backups)
+    }
+
+    @Test
     fun testDirectUposRequiresTwoTrustedCandidatesBeforeEnteringBtr() {
         val primary = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/12345.m4s"
         val onlySameHost = AcceleratorConfig(

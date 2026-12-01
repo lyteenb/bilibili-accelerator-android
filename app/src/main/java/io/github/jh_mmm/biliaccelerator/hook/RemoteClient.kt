@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.Bundle
 import android.util.Log
 import com.google.gson.Gson
+import io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
 import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
 import io.github.jh_mmm.biliaccelerator.core.IpcSecurity
@@ -20,12 +21,9 @@ import io.github.jh_mmm.biliaccelerator.core.DebugSendOutcome
 import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.provider.StatsProvider
 import io.github.jh_mmm.biliaccelerator.receiver.StatsReceiver
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 object RemoteClient {
 
@@ -53,13 +51,14 @@ object RemoteClient {
     private val configCacheNanos = TimeUnit.SECONDS.toNanos(30)
     private val configRetryNanos = TimeUnit.SECONDS.toNanos(5)
 
-    private val pendingBatch = ConcurrentLinkedQueue<RewriteResult>()
-    private const val BATCH_MAX_SIZE = 10
+    private val pendingBatch = ArrayDeque<RewriteResult>()
+    private const val BATCH_MAX_SIZE = 50
     private const val MAX_PENDING_BATCH = 200
     private const val FLUSH_INTERVAL_MS = 1500L
-    private var pendingFlushFuture: ScheduledFuture<*>? = null
+    private const val BROADCAST_INTERVAL_MS = 1000L
     private val flushLock = Any()
-    private val lastBroadcastTime = AtomicLong(0L)
+    private var reportFlushScheduled = false
+    private var lastRewriteBroadcastNanos: Long? = null
     private val pendingDebug = DebugHostQueue()
     private val debugScheduler = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "RemoteClient-DebugWorker").apply { isDaemon = true }
@@ -153,28 +152,30 @@ object RemoteClient {
         hasResolvedConfig = true
         applyDebugLogging(config.enableDebugLogging)
         saveConfigToLocalCache(context, config)
-        if (config.enabled && config.enableBtr) {
-            io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.start(
-                concurrency = config.btrConcurrency,
-                chunkSizeKb = config.btrChunkSizeKb,
-                autoConcurrency = config.btrAutoConcurrency,
-                autoChunkSize = config.btrAutoChunkSize
-            )
-            val process = resolveProcessName(context) ?: context.packageName
-            val statusKey = "btr_proxy_$process"
-            if (io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.isStarted) {
-                HookStatusTracker.recordStatus(
-                    statusKey,
-                    "127.0.0.1:${io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.port}"
-                )
-            } else {
-                HookStatusTracker.recordStatus(statusKey, "start_failed")
-            }
+        val process = resolveProcessName(context) ?: context.packageName
+        val status = if (config.enabled && config.enableBtr) {
+            val port = ensureBtrProxyPort(updateOptions = true)
+            if (port > 0) "127.0.0.1:$port" else "start_failed"
         } else {
-            io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.stop()
-            val process = resolveProcessName(context) ?: context.packageName
-            HookStatusTracker.recordStatus("btr_proxy_$process", "disabled")
+            BtrLocalProxyServer.stop()
+            "disabled"
         }
+        HookStatusTracker.recordStatus("btr_proxy_$process", status)
+    }
+
+    // Configuration publication and proxy starts share the same lock.
+    internal fun ensureBtrProxyPort(updateOptions: Boolean = false): Int = synchronized(configRefresh) {
+        val current = cachedConfig
+        if (!current.enabled || !current.enableBtr) return@synchronized 0
+        if (updateOptions || !BtrLocalProxyServer.isStarted) {
+            BtrLocalProxyServer.start(
+                concurrency = current.btrConcurrency,
+                chunkSizeKb = current.btrChunkSizeKb,
+                autoConcurrency = current.btrAutoConcurrency,
+                autoChunkSize = current.btrAutoChunkSize
+            )
+        }
+        BtrLocalProxyServer.port
     }
 
     private fun fetchConfigDirect(context: Context): AcceleratorConfig? {
@@ -395,19 +396,13 @@ object RemoteClient {
     }
 
     fun notifyRewrite(result: RewriteResult) {
-        while (pendingBatch.size >= MAX_PENDING_BATCH) {
-            pendingBatch.poll()
-        }
-        pendingBatch.offer(sanitizeForIpc(result))
-
-        if (pendingBatch.size >= BATCH_MAX_SIZE) {
-            reportScheduler.execute { flushBatch() }
-        } else {
-            synchronized(flushLock) {
-                pendingFlushFuture?.cancel(false)
-                pendingFlushFuture = reportScheduler.schedule({
-                    flushBatch()
-                }, FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
+        val sanitized = sanitizeForIpc(result)
+        synchronized(flushLock) {
+            if (pendingBatch.size == MAX_PENDING_BATCH) pendingBatch.removeFirst()
+            pendingBatch.addLast(sanitized)
+            if (!reportFlushScheduled) {
+                reportFlushScheduled = true
+                reportScheduler.schedule(::flushBatch, FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
             }
         }
     }
@@ -436,17 +431,34 @@ object RemoteClient {
     }
 
     private fun flushBatch() {
-        val batch = mutableListOf<RewriteResult>()
-        while (batch.size < 50) {
-            val item = pendingBatch.poll() ?: break
-            batch.add(sanitizeForIpc(item))
+        val batch = synchronized(flushLock) {
+            List(minOf(BATCH_MAX_SIZE, pendingBatch.size)) { pendingBatch.removeFirst() }
         }
-        if (batch.isEmpty()) return
+        var retryDelay = 0L
+        try {
+            if (batch.isNotEmpty()) retryDelay = reportRewriteBatch(batch)
+        } finally {
+            synchronized(flushLock) {
+                if (retryDelay > 0L) {
+                    val retryCount = minOf(batch.size, MAX_PENDING_BATCH - pendingBatch.size)
+                    for (index in batch.lastIndex downTo batch.size - retryCount) {
+                        pendingBatch.addFirst(batch[index])
+                    }
+                }
+                if (pendingBatch.isEmpty()) {
+                    reportFlushScheduled = false
+                } else {
+                    reportScheduler.schedule(::flushBatch, retryDelay, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+    }
 
+    private fun reportRewriteBatch(batch: List<RewriteResult>): Long {
         val context = getContext()
         if (context == null) {
             Log.w(TAG, "统计批量上报跳过：目标进程 Context 为空 (丢弃 ${batch.size} 条)")
-            return
+            return 0L
         }
 
         val json = gson.toJson(batch)
@@ -471,43 +483,32 @@ object RemoteClient {
             Log.d(TAG, "[Provider] 暂不可达: ${t.javaClass.simpleName} (${t.message})")
         }
 
-        // 2. 兜底通道：发送带鉴权 Token 的显式广播，附带限流防止广播风暴（1.0.5 经典双通道）
-        if (!reported) {
-            val now = System.currentTimeMillis()
-            val timeSinceLastBroadcast = now - lastBroadcastTime.get()
-            if (timeSinceLastBroadcast >= 1000L) {
-                lastBroadcastTime.set(now)
-                try {
-                    val authToken = broadcastAuthToken(context)
+        if (reported) return 0L
 
-                    val procName = resolveProcessName(context) ?: context.packageName
-                    val intent = Intent(StatsReceiver.ACTION_RECORD_REWRITE).apply {
-                        setPackage(BiliAcceleratorCore.MODULE_PACKAGE)
-                        addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
-                        putExtra(StatsReceiver.EXTRA_REWRITE_BATCH_JSON, json)
-                        putExtra(StatsReceiver.EXTRA_AUTH_TOKEN, authToken)
-                        putExtra(StatsReceiver.EXTRA_CLIENT_PACKAGE, context.packageName)
-                        putExtra(StatsReceiver.EXTRA_CLIENT_PROCESS, procName)
-                    }
-                    context.sendBroadcast(intent)
-                    Log.i(TAG, "[Broadcast] 备用通道批量发送成功 (${batch.size} 条重定向)")
-                } catch (t: Throwable) {
-                    Log.w(TAG, "[Broadcast] 发送异常: $t")
-                }
-            } else {
-                // 修复丢包缺陷：将尚未发送的批次数据重新回填到队列头部，并安排延迟重试
-                for (item in batch) {
-                    pendingBatch.offer(item)
-                }
-                val retryDelay = maxOf(100L, 1000L - timeSinceLastBroadcast)
-                synchronized(flushLock) {
-                    pendingFlushFuture?.cancel(false)
-                    pendingFlushFuture = reportScheduler.schedule({
-                        flushBatch()
-                    }, retryDelay, TimeUnit.MILLISECONDS)
-                }
-                Log.d(TAG, "[Broadcast] 广播限流保护触发，已回填 ${batch.size} 条数据并将于 ${retryDelay}ms 后重试")
-            }
+        // Limit the authenticated broadcast fallback independently of Provider delivery.
+        val now = System.nanoTime()
+        val elapsed = lastRewriteBroadcastNanos?.let { TimeUnit.NANOSECONDS.toMillis(now - it) }
+        if (elapsed != null && elapsed < BROADCAST_INTERVAL_MS) {
+            return BROADCAST_INTERVAL_MS - elapsed
         }
+
+        lastRewriteBroadcastNanos = now
+        try {
+            val authToken = broadcastAuthToken(context)
+            val procName = resolveProcessName(context) ?: context.packageName
+            val intent = Intent(StatsReceiver.ACTION_RECORD_REWRITE).apply {
+                setPackage(BiliAcceleratorCore.MODULE_PACKAGE)
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                putExtra(StatsReceiver.EXTRA_REWRITE_BATCH_JSON, json)
+                putExtra(StatsReceiver.EXTRA_AUTH_TOKEN, authToken)
+                putExtra(StatsReceiver.EXTRA_CLIENT_PACKAGE, context.packageName)
+                putExtra(StatsReceiver.EXTRA_CLIENT_PROCESS, procName)
+            }
+            context.sendBroadcast(intent)
+            Log.i(TAG, "[Broadcast] 备用通道批量发送成功 (${batch.size} 条重定向)")
+        } catch (t: Throwable) {
+            Log.w(TAG, "[Broadcast] 发送异常: $t")
+        }
+        return 0L
     }
 }

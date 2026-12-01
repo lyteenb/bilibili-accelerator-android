@@ -148,11 +148,13 @@ object BiliAcceleratorCore {
         return if (isOverseasEnvironment()) OVERSEAS_CANDIDATE_POOL.first() else MAINLAND_CANDIDATE_POOL.first()
     }
 
+    internal fun normalizeCustomCdnPool(hosts: List<String>): List<String> = hosts
+        .map { cleanHost(it).lowercase() }
+        .filter { isBiliCdnHost(it) && !isAkamaiHost(it) }
+        .distinct()
+
     fun getEffectiveCdnPool(config: AcceleratorConfig): List<String> {
-        val userList = config.customCdnPool
-            .map { cleanHost(it).lowercase() }
-            .filter { isBiliCdnHost(it) && !isAkamaiHost(it) }
-            .distinct()
+        val userList = normalizeCustomCdnPool(config.customCdnPool)
         val basePool = if (userList.isNotEmpty()) userList else {
             if (isOverseasEnvironment()) OVERSEAS_CANDIDATE_POOL else MAINLAND_CANDIDATE_POOL
         }
@@ -666,7 +668,8 @@ object BiliAcceleratorCore {
         if (isLoopbackHost(hostname)) {
             return noChange(original, "loopback-pass", segmentKey = segKey)
         }
-        if (hasDrmSignal(original)) {
+        val relayWrapper = (parsed.path.isEmpty() || parsed.path == "/") && isRelayWrapper(original)
+        if (hasDrmSignal(original) || (relayWrapper && hasDrmSignal(unwrapRelayUrl(original).orEmpty()))) {
             return noChange(original, "drm-protected", isPcdn = false, isMcdn = false, segmentKey = segKey)
         }
         if (isEpisodePreview(original)) {
@@ -683,7 +686,7 @@ object BiliAcceleratorCore {
             return noChange(original, "live-ok", isPcdn = false, isMcdn = false, segmentKey = segKey)
         }
 
-        if (isRelayWrapper(original)) {
+        if (relayWrapper) {
             if (!config.proxyMcdn || hostname == cleanProxyHost) {
                 return noChange(original, "already-proxied", isMcdn = true)
             }

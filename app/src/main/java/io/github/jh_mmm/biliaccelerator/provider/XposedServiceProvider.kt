@@ -192,19 +192,26 @@ class XposedServiceProvider : ContentProvider() {
                     }
                     // Discard results from a binder that has since died or been
                     // replaced, otherwise an old async query can restore stale scope.
-                    if (!isScopeQuerySourceCurrent(targetBinder)) {
+                    val published = synchronized(lock) {
+                        if (!isScopeQuerySourceCurrent(targetBinder)) {
+                            false
+                        } else {
+                            io.github.jh_mmm.biliaccelerator.core.StatsManager.recordFrameworkScope(scope)
+                            true
+                        }
+                    }
+                    if (!published) {
                         io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.record(
                             "FRAMEWORK",
                             "stale scope query result discarded"
                         )
                         return@execute
                     }
-                    safeInfo("Queried framework scope: $scope")
+                    safeInfo("Queried framework scope: ${scope.size} packages")
                     io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.record(
                         "FRAMEWORK",
                         "scope query succeeded count=${scope.size}"
                     )
-                    io.github.jh_mmm.biliaccelerator.core.StatsManager.recordFrameworkScope(scope)
                 } catch (t: Throwable) {
                     safeWarn("Async scope query exception: ${t.message}")
                 }

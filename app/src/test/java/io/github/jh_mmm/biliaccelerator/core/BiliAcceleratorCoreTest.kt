@@ -132,6 +132,20 @@ class BiliAcceleratorCoreTest {
     }
 
     @Test
+    fun encodedDrmFlagsInOfficialRelayPreventRewriting() {
+        val relay = "https://proxy-tf-all-tx.bilivideo.com/?url=" +
+            "https%3A%2F%2Fupos-sz-mirrorcos.bilivideo.com%2Fupgcxcode%2F123.m4s%3F"
+        for (flag in listOf("has_drm%3D1", "drm_type%3D1")) {
+            val original = relay + flag
+            val result = BiliAcceleratorCore.rewriteUrl(original, defaultConfig)
+            assertFalse(result.changed)
+            assertEquals("drm-protected", result.reason)
+            assertEquals(original, result.finalUrl)
+        }
+        assertTrue(BiliAcceleratorCore.rewriteUrl(relay + "drm_type%3D0", defaultConfig).changed)
+    }
+
+    @Test
     fun testIsAudioTrackDolbyAndFlac() {
         assertTrue(BiliAcceleratorCore.isAudioTrack("https://host.com/upgcxcode/123-1-30280.m4s"))
         assertTrue(BiliAcceleratorCore.isAudioTrack("https://host.com/upgcxcode/123-1-30250.m4s")) // Dolby

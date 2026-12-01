@@ -32,6 +32,16 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal class BtrMediaSample(val totalLength: Long, val start: Long, val bytes: ByteArray) {
     val end: Long get() = start + bytes.size - 1L
+    private val verifiedRoutes = object : LinkedHashMap<String, Unit>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean =
+            size > 40
+    }
+
+    @Synchronized fun isVerified(url: String): Boolean = verifiedRoutes[url] != null
+
+    @Synchronized fun markVerified(url: String) {
+        verifiedRoutes[url] = Unit
+    }
 }
 
 object BtrChunkEngine {
@@ -460,11 +470,7 @@ object BtrChunkEngine {
         val probeBytes = probe.firstBytes
         val sample = if (probeBytes != null) {
             val candidate = BtrMediaSample(total, probe.offset, probeBytes.copyOf(minOf(probeBytes.size, PROBE_PREFIX_BYTES)))
-            session.cacheSample(candidate, contentType).also { reference ->
-                if (reference === candidate) {
-                    probe.sourceUrl?.let { session.verifiedCandidates[it] = reference }
-                }
-            }
+            session.cacheSample(candidate, contentType, probe.sourceUrl)
         } else cached?.takeIf { it.totalLength == total }
         val activeChunkSize = calculateDynamicChunkSize(total, chunkSizeKb, autoChunkSize, isAudio)
         val hosts = candidates.map(::extractHostname).distinct()
@@ -945,9 +951,9 @@ object BtrChunkEngine {
             if (source.stream.isClosed || source.session.isUrlRejected(url) ||
                 isHostPenalized(extractHostname(url))
             ) return null
-            if ((url in synthesized || url == fallback) &&
-                !verifyCandidate(source, url, sample, client)
-            ) return null
+            val requiresFullSample = url in synthesized || url == fallback
+            if (requiresFullSample && (sample == null || sample.bytes.size < 4096)) return null
+            if (sample != null && !verifyCandidate(source, url, sample, client)) return null
 
             val prefix = if (resume == null) 0 else buffer.received
             val actualStart = start + prefix
@@ -1011,17 +1017,16 @@ object BtrChunkEngine {
     private fun verifyCandidate(
         source: SourceRequest,
         url: String,
-        sample: BtrMediaSample?,
+        sample: BtrMediaSample,
         client: OkHttpClient
     ): Boolean {
-        if (sample == null || sample.bytes.size < 4096) return false
+        if (sample.isVerified(url)) return true
         val session = source.session
-        if (session.verifiedCandidates[url] === sample) return true
         val slot = session.verificationSlot(url)
         return try {
             if (!BtrHttpClient.acquireSlot(slot, source.stream, wait = false)) throw RouteBusy()
             try {
-                if (session.verifiedCandidates[url] === sample) return true
+                if (sample.isVerified(url)) return true
                 if (session.isUrlRejected(url) || isHostPenalized(extractHostname(url))) return false
                 execute(source, client, request(source, url, "bytes=${sample.start}-${sample.end}"), waitForHost = false) { response, _ ->
                     if (response.code != 206) {
@@ -1034,7 +1039,7 @@ object BtrChunkEngine {
                         rejectUrl(source, url, "candidate_sample_mismatch")
                         false
                     } else {
-                        session.verifiedCandidates[url] = sample
+                        sample.markVerified(url)
                         true
                     }
                 }
