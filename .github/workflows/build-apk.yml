@@ -30,9 +30,14 @@ jobs:
     permissions:
       contents: read
 
+    outputs:
+      is_release: ${{ steps.classify_ref.outputs.is_release }}
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up patched Temurin JDK 17
         uses: actions/setup-java@v5
@@ -59,42 +64,6 @@ jobs:
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
-      - name: Setup Release Keystore
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > app/release.jks
-            if [ ! -s app/release.jks ]; then
-              echo "::error::KEYSTORE_BASE64 was provided but base64 decoding failed or produced an empty file!"
-              exit 1
-            fi
-            if [ -z "$STORE_PASS" ] || [ -z "$ALIAS" ]; then
-              echo "::error::KEYSTORE_PASSWORD or KEY_ALIAS secret is missing while KEYSTORE_BASE64 is provided!"
-              exit 1
-            fi
-            echo "KEYSTORE_PASSWORD=$STORE_PASS" >> $GITHUB_ENV
-            echo "KEY_ALIAS=$ALIAS" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=${KEY_PASS:-$STORE_PASS}" >> $GITHUB_ENV
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "::error::Release tag build requires secret KEYSTORE_BASE64 to guarantee consistent APK signatures!"
-            exit 1
-          else
-            echo "::warning::KEYSTORE_BASE64 is not set; generating ephemeral development keystore"
-            DEV_PASS=$(openssl rand -hex 16)
-            keytool -genkey -v -keystore app/release.jks -alias dev -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$DEV_PASS" -keypass "$DEV_PASS" \
-              -dname "CN=BiliAccelerator, OU=Dev, O=BiliAccelerator, L=SH, ST=SH, C=CN"
-            echo "KEYSTORE_PASSWORD=$DEV_PASS" >> $GITHUB_ENV
-            echo "KEY_ALIAS=dev" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=$DEV_PASS" >> $GITHUB_ENV
-            echo "IS_DEV_BUILD=true" >> $GITHUB_ENV
-          fi
-          echo "Keystore ready: $(wc -c < app/release.jks) bytes"
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
-
       - name: Run Lint & Unit Tests
         shell: bash
         run: |
@@ -109,52 +78,76 @@ jobs:
             exit "$status"
           fi
 
-      - name: Build Release APK
+      - name: Classify build ref
+        id: classify_ref
         shell: bash
         run: |
-          set +e
-          ./gradlew assembleRelease --stacktrace 2>&1 | tee release.log
-          status=$?
-          set -e
-          if (( status != 0 )); then
-            ERR=$(grep -E "(e: |error:|FAILURE:|FAILED|Exception:)" release.log | head -n 30 | tr '\n' ' ' || true)
-            echo "::error::Release build failed (exit $status): $ERR"
-            tail -n 100 release.log
-            exit "$status"
+          is_release=false
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            is_release=true
           fi
+          printf 'is_release=%s\n' "$is_release" >> "$GITHUB_OUTPUT"
+
+      - name: Build and Verify Release APK
+        shell: bash
         env:
-          KEYSTORE_FILE: release.jks
-          KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ env.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ steps.classify_ref.outputs.is_release == 'true' && secrets.KEYSTORE_BASE64 || '' }}
+          KEYSTORE_PASSWORD: ${{ steps.classify_ref.outputs.is_release == 'true' && secrets.KEYSTORE_PASSWORD || '' }}
+          KEY_ALIAS: ${{ steps.classify_ref.outputs.is_release == 'true' && secrets.KEY_ALIAS || '' }}
+          KEY_PASSWORD: ${{ steps.classify_ref.outputs.is_release == 'true' && secrets.KEY_PASSWORD || '' }}
+        run: |
+          umask 077
+          keystore=app/release.jks
+          if [[ -e "$keystore" || -L "$keystore" ]]; then
+            echo "::error::A release keystore already exists in the checkout."
+            exit 1
+          fi
+          trap 'rm -f -- "$keystore"' EXIT
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" ]]; then
+              echo "::error::Release tags require KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS."
+              exit 1
+            fi
+            if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$keystore" || [[ ! -s "$keystore" ]]; then
+              echo "::error::Could not decode the release keystore."
+              exit 1
+            fi
+            export KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          else
+            dev_pass="$(openssl rand -hex 16)"
+            export KEYSTORE_PASSWORD="$dev_pass" KEY_ALIAS=dev KEY_PASSWORD="$dev_pass"
+            keytool -genkeypair -keystore "$keystore" -alias dev -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$dev_pass" -keypass "$dev_pass" \
+              -dname "CN=BiliAccelerator, OU=Dev, O=BiliAccelerator, L=SH, ST=SH, C=CN"
+          fi
+          unset KEYSTORE_BASE64
+          if ! ./gradlew --no-daemon assembleRelease --stacktrace 2>&1 | tee release.log; then
+            echo "::error::Release APK build failed."
+            tail -n 100 release.log
+            exit 1
+          fi
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
 
       - name: Prepare APK Artifacts
         id: prepare_artifact
+        shell: bash
         run: |
           mkdir -p outputs
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          VERSION_TAG="${{ github.ref_name }}"
-          if [[ "$VERSION_TAG" == v* ]]; then
-            NAME="BiliAccelerator-${VERSION_TAG}.apk"
+          short_sha="${GITHUB_SHA:0:7}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="$GITHUB_REF_NAME"
+            if [[ "$version" =~ ^v[A-Za-z0-9._+-]+$ ]]; then
+              name="BiliAccelerator-${version}.apk"
+            else
+              name="BiliAccelerator-${short_sha}-release.apk"
+            fi
           else
-            NAME="BiliAccelerator-${SHORT_SHA}-dev.apk"
-            echo "::warning::Non-release tag build produced a development artifact (-dev) with ephemeral signing key. Do NOT distribute as an official release."
+            name="BiliAccelerator-${short_sha}-dev.apk"
+            echo "::warning::Development APK is signed with an ephemeral key."
           fi
-          APK_FILE=$(find app/build/outputs -name "*release*.apk" 2>/dev/null | head -n 1)
-          if [ -z "$APK_FILE" ]; then
-            APK_FILE=$(find app/build/outputs -name "*.apk" 2>/dev/null | head -n 1)
-          fi
-          echo "### Outputs Listing" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          find app/build/outputs -type f >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          if [ -z "$APK_FILE" ]; then
-            echo "::error::No APK found in app/build/outputs!"
-            exit 1
-          fi
-          cp "$APK_FILE" "outputs/${NAME}"
-          echo "artifact_name=${NAME}" >> $GITHUB_OUTPUT
-          echo "Generated APK: outputs/${NAME} (from $APK_FILE)"
+          cp -- app/build/outputs/apk/release/app-release.apk "outputs/$name"
+          printf 'artifact_name=%s\n' "$name" >> "$GITHUB_OUTPUT"
+          printf 'Generated APK: outputs/%s\n' "$name"
 
       - name: Upload APK to Actions Artifacts
         uses: actions/upload-artifact@v4
@@ -166,7 +159,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,6 +169,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Extract Tag Release Notes
         run: |
