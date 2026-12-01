@@ -23,6 +23,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -57,11 +59,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -113,6 +120,15 @@ fun SettingsScreen(
     bottomContentPadding: Dp = 80.dp
 ) {
     var currentSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MAIN) }
+    val moduleDisabledReason = if (config.enabled) null else {
+        stringResource(R.string.summary_requires_setting, stringResource(R.string.label_module_enabled))
+    }
+    val btrDisabledReason = moduleDisabledReason ?: if (config.enableBtr) null else {
+        stringResource(R.string.summary_requires_setting, stringResource(R.string.label_enable_btr))
+    }
+    val mcdnDisabledReason = moduleDisabledReason ?: if (config.proxyMcdn) null else {
+        stringResource(R.string.summary_requires_setting, stringResource(R.string.label_enable_mcdn_proxy))
+    }
 
     var showUposDialog by rememberSaveable { mutableStateOf(false) }
     var showSpeedTestDialog by rememberSaveable { mutableStateOf(false) }
@@ -308,7 +324,7 @@ fun SettingsScreen(
 
                                 PreferenceSwitchItem(
                                     title = stringResource(R.string.label_force_upos),
-                                    summary = stringResource(R.string.summary_force_upos),
+                                    summary = moduleDisabledReason ?: stringResource(R.string.summary_force_upos),
                                     checked = config.forceUpos,
                                     onCheckedChange = { onConfigChange(config.copy(forceUpos = it)) },
                                     enabled = config.enabled
@@ -324,7 +340,7 @@ fun SettingsScreen(
                             PreferenceGroupCard {
                                 PreferenceSwitchItem(
                                     title = stringResource(R.string.label_enable_pcdn_block),
-                                    summary = stringResource(R.string.summary_enable_pcdn_block),
+                                    summary = moduleDisabledReason ?: stringResource(R.string.summary_enable_pcdn_block),
                                     checked = config.blockPcdn,
                                     onCheckedChange = { onConfigChange(config.copy(blockPcdn = it)) },
                                     icon = Icons.Outlined.Security,
@@ -354,7 +370,7 @@ fun SettingsScreen(
 
                                 PreferenceDropdownItem(
                                     title = "MCDN 策略配置",
-                                    summary = mcdnSummary,
+                                    summary = moduleDisabledReason ?: mcdnSummary,
                                     selectedValue = if (config.proxyMcdn) "已开启" else "已停用",
                                     icon = Icons.Outlined.AltRoute,
                                     onClick = { currentSubPage = SettingsSubPage.MCDN },
@@ -375,7 +391,7 @@ fun SettingsScreen(
 
                                 PreferenceDropdownItem(
                                     title = "BTR 并发切片加速",
-                                    summary = btrSummary,
+                                    summary = moduleDisabledReason ?: btrSummary,
                                     selectedValue = if (config.enableBtr) "已开启" else "已停用",
                                     icon = Icons.Outlined.Bolt,
                                     onClick = { currentSubPage = SettingsSubPage.BTR },
@@ -386,7 +402,7 @@ fun SettingsScreen(
 
                                 PreferenceSwitchItem(
                                     title = "改写 Akamai 官方节点",
-                                    summary = "默认放行官方 Akamai 线路；开启后将其重定向至首选 UPOS 镜像（适合当地 Akamai 连接较慢的情况）",
+                                    summary = moduleDisabledReason ?: "默认放行官方 Akamai 线路；开启后将其重定向至首选 UPOS 镜像（适合当地 Akamai 连接较慢的情况）",
                                     checked = config.rewriteAkamai,
                                     onCheckedChange = { onConfigChange(config.copy(rewriteAkamai = it)) },
                                     enabled = config.enabled
@@ -396,7 +412,7 @@ fun SettingsScreen(
 
                                 PreferenceSwitchItem(
                                     title = stringResource(R.string.label_port_heuristic),
-                                    summary = stringResource(R.string.summary_port_heuristic),
+                                    summary = moduleDisabledReason ?: stringResource(R.string.summary_port_heuristic),
                                     checked = config.portHeuristic,
                                     onCheckedChange = { onConfigChange(config.copy(portHeuristic = it)) },
                                     enabled = config.enabled
@@ -406,7 +422,14 @@ fun SettingsScreen(
 
                                 PreferenceSwitchItem(
                                     title = stringResource(R.string.label_enable_moss),
-                                    summary = stringResource(R.string.summary_enable_moss),
+                                    summary = moduleDisabledReason ?: if (config.blockPcdn) {
+                                        stringResource(R.string.summary_enable_moss)
+                                    } else {
+                                        stringResource(
+                                            R.string.summary_requires_setting,
+                                            stringResource(R.string.label_enable_pcdn_block)
+                                        )
+                                    },
                                     checked = config.enableMossHook,
                                     onCheckedChange = { onConfigChange(config.copy(enableMossHook = it)) },
                                     enabled = config.enabled && config.blockPcdn
@@ -441,7 +464,14 @@ fun SettingsScreen(
 
                                 PreferenceActionItem(
                                     title = stringResource(R.string.btn_download_debug_report),
-                                    summary = stringResource(R.string.summary_download_debug_report),
+                                    summary = if (config.enableDebugLogging) {
+                                        stringResource(R.string.summary_download_debug_report)
+                                    } else {
+                                        stringResource(
+                                            R.string.summary_requires_setting,
+                                            stringResource(R.string.label_enable_debug_logging)
+                                        )
+                                    },
                                     icon = Icons.Outlined.BugReport,
                                     onClick = onDownloadDebugReport,
                                     enabled = config.enableDebugLogging
@@ -519,7 +549,7 @@ fun SettingsScreen(
                             PreferenceGroupCard {
                                 PreferenceSwitchItem(
                                     title = stringResource(R.string.label_enable_mcdn_proxy),
-                                    summary = stringResource(R.string.summary_enable_mcdn_proxy),
+                                    summary = moduleDisabledReason ?: stringResource(R.string.summary_enable_mcdn_proxy),
                                     checked = config.proxyMcdn,
                                     onCheckedChange = { onConfigChange(config.copy(proxyMcdn = it)) },
                                     icon = Icons.Outlined.AltRoute,
@@ -537,7 +567,7 @@ fun SettingsScreen(
 
                                 PreferenceDropdownItem(
                                     title = stringResource(R.string.label_proxy_host),
-                                    summary = "当前中继: ${config.proxyHost}",
+                                    summary = mcdnDisabledReason ?: "当前中继: ${config.proxyHost}",
                                     selectedValue = currentProxyLabel,
                                     onClick = { showProxyHostDialog = true },
                                     enabled = config.enabled && config.proxyMcdn
@@ -554,7 +584,7 @@ fun SettingsScreen(
 
                                 PreferenceDropdownItem(
                                     title = "MCDN 调度策略",
-                                    summary = "当前策略: $currentMcdnStrategyLabel",
+                                    summary = mcdnDisabledReason ?: "当前策略: $currentMcdnStrategyLabel",
                                     selectedValue = currentMcdnStrategyLabel.substringBefore(" ("),
                                     onClick = { showMcdnStrategyDialog = true },
                                     enabled = config.enabled && config.proxyMcdn
@@ -596,8 +626,8 @@ fun SettingsScreen(
                         item(key = "card-btr-main") {
                             PreferenceGroupCard {
                                 PreferenceSwitchItem(
-                                    title = "BTR 多线程并发切片加速",
-                                    summary = "通过本地回环代理并发拉取 Range 分片并执行多源 CDN 智能调度",
+                                    title = stringResource(R.string.label_enable_btr),
+                                    summary = moduleDisabledReason ?: "通过本地回环代理并发拉取 Range 分片并执行多源 CDN 智能调度",
                                     checked = config.enableBtr,
                                     onCheckedChange = { onConfigChange(config.copy(enableBtr = it)) },
                                     icon = Icons.Outlined.Bolt,
@@ -608,7 +638,7 @@ fun SettingsScreen(
 
                                 PreferenceSwitchItem(
                                     title = "BTR 自动动态线程调节",
-                                    summary = "开播和拖动进度后的前几片扩大预取窗口，随后回落到稳定并发",
+                                    summary = btrDisabledReason ?: "开播和拖动进度后的前几片扩大预取窗口，随后回落到稳定并发",
                                     checked = config.btrAutoConcurrency,
                                     onCheckedChange = { onConfigChange(config.copy(btrAutoConcurrency = it)) },
                                     enabled = config.enabled && config.enableBtr
@@ -638,7 +668,7 @@ fun SettingsScreen(
 
                                 PreferenceSliderItem(
                                     title = "BTR 并发线程数",
-                                    summary = concurrencySummary,
+                                    summary = btrDisabledReason ?: concurrencySummary,
                                     value = previewConcurrency.toFloat(),
                                     onValueChange = { previewConcurrency = it.roundToInt() },
                                     onValueChangeFinished = {
@@ -667,7 +697,7 @@ fun SettingsScreen(
 
                                 PreferenceSliderItem(
                                     title = "并发 CDN 节点池",
-                                    summary = poolSummary,
+                                    summary = btrDisabledReason ?: poolSummary,
                                     value = previewPool.toFloat(),
                                     onValueChange = { previewPool = it.roundToInt() },
                                     onValueChangeFinished = {
@@ -687,21 +717,20 @@ fun SettingsScreen(
 
                                 PreferenceActionItem(
                                     title = "自定义 CDN 节点池",
-                                    summary = if (config.customCdnPool.isEmpty()) {
+                                    summary = btrDisabledReason ?: if (config.customCdnPool.isEmpty()) {
                                         "未自定义，使用系统默认同区域 UPOS 节点池"
                                     } else {
                                         "已配置 ${config.customCdnPool.size} 个官方 CDN 节点"
                                     },
-                                    onClick = {
-                                        if (config.enabled && config.enableBtr) showCustomCdnDialog = true
-                                    }
+                                    onClick = { showCustomCdnDialog = true },
+                                    enabled = slidersEnabled
                                 )
 
                                 PreferenceDivider()
 
                                 PreferenceSwitchItem(
                                     title = "BTR 自适应切片尺寸",
-                                    summary = "根据视频体积与清晰度在 256KB~2MB 动态匹配切片大小，兼顾秒开与高码率吞吐",
+                                    summary = btrDisabledReason ?: "根据视频体积与清晰度在 256KB~2MB 动态匹配切片大小，兼顾秒开与高码率吞吐",
                                     checked = config.btrAutoChunkSize,
                                     onCheckedChange = { onConfigChange(config.copy(btrAutoChunkSize = it)) },
                                     enabled = config.enabled && config.enableBtr
@@ -734,7 +763,7 @@ fun SettingsScreen(
 
                                 PreferenceSliderItem(
                                     title = "基准分片大小",
-                                    summary = chunkSizeSummary,
+                                    summary = btrDisabledReason ?: chunkSizeSummary,
                                     value = previewChunkIndex.toFloat(),
                                     onValueChange = { previewChunkIndex = it.roundToInt().coerceIn(0, chunkOptions.lastIndex) },
                                     onValueChangeFinished = {
@@ -761,7 +790,7 @@ fun SettingsScreen(
                             PreferenceGroupCard {
                                 PreferenceSwitchItem(
                                     title = "剧集加速专属模式",
-                                    summary = "番剧、电影、纪录片等 PGC 内容启用同区域多源调度；试看流与 DRM 流保持原生直通",
+                                    summary = btrDisabledReason ?: "番剧、电影、纪录片等 PGC 内容启用同区域多源调度；试看流与 DRM 流保持原生直通",
                                     checked = config.enableEpisodeAcceleration,
                                     onCheckedChange = { onConfigChange(config.copy(enableEpisodeAcceleration = it)) },
                                     enabled = config.enabled && config.enableBtr
@@ -922,10 +951,24 @@ private fun ProxyHostDialog(
         mutableStateOf(if (isPreset) "" else currentHost)
     }
     var customHostError by rememberSaveable { mutableStateOf(false) }
+    val customHostFocus = remember { FocusRequester() }
+
+    fun submitSelection() {
+        if (selectedPresetIndex in presets.indices) {
+            onSelect(presets[selectedPresetIndex].first)
+            return
+        }
+        val cleaned = BiliAcceleratorCore.cleanHost(customHost).substringBefore(':').lowercase()
+        when {
+            cleaned.isBlank() -> onSelect(presets.first().first)
+            BiliAcceleratorCore.isOfficialBiliHost(cleaned) -> onSelect(cleaned)
+            else -> customHostError = true
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("MCDN 中继代理节点") },
+        title = { Text(stringResource(R.string.label_proxy_host)) },
         text = {
             Column(
                 modifier = Modifier
@@ -978,13 +1021,14 @@ private fun ProxyHostDialog(
                         onClick = null
                     )
                     Text(
-                        text = "自定义中继域名",
+                        text = stringResource(R.string.label_proxy_custom_host),
                         fontSize = 14.sp,
                         modifier = Modifier.padding(start = 8.dp)
                     )
                 }
 
                 if (selectedPresetIndex == presets.size) {
+                    LaunchedEffect(customHostFocus) { customHostFocus.requestFocus() }
                     OutlinedTextField(
                         value = customHost,
                         onValueChange = {
@@ -993,9 +1037,18 @@ private fun ProxyHostDialog(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                            .focusRequester(customHostFocus),
+                        label = { Text(stringResource(R.string.label_proxy_custom_host)) },
                         placeholder = { Text("例: proxy-tf-all-ws.bilivideo.com", fontSize = 13.sp) },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { submitSelection() }),
                         isError = customHostError,
                         supportingText = {
                             if (customHostError) {
@@ -1013,19 +1066,8 @@ private fun ProxyHostDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                if (selectedPresetIndex in presets.indices) {
-                    onSelect(presets[selectedPresetIndex].first)
-                } else {
-                    val cleaned = BiliAcceleratorCore.cleanHost(customHost).substringBefore(':').lowercase()
-                    when {
-                        cleaned.isBlank() -> onSelect("proxy-tf-all-ws.bilivideo.com")
-                        BiliAcceleratorCore.isOfficialBiliHost(cleaned) -> onSelect(cleaned)
-                        else -> customHostError = true
-                    }
-                }
-            }) {
-                Text("确定")
+            TextButton(onClick = ::submitSelection) {
+                Text(stringResource(R.string.dialog_ok))
             }
         },
         dismissButton = {

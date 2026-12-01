@@ -304,6 +304,29 @@ fun PreferenceActionItem(
     }
 }
 
+internal fun resolveSliderValue(
+    fraction: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    touchKeyPoints: List<Float> = emptyList(),
+    magnetThreshold: Float = 0.035f
+): Float {
+    val clampedFraction = fraction.coerceIn(0f, 1f)
+    val start = valueRange.start
+    val span = valueRange.endInclusive - start
+    if (steps > 0) {
+        val stepCount = steps + 1
+        val stepIndex = (clampedFraction * stepCount).roundToInt()
+        return start + span * stepIndex / stepCount
+    }
+
+    val closest = touchKeyPoints.minByOrNull { abs((it - start) / span - clampedFraction) }
+    if (closest != null && abs((closest - start) / span - clampedFraction) <= magnetThreshold) {
+        return closest
+    }
+    return lerp(start, valueRange.endInclusive, clampedFraction)
+}
+
 @Composable
 fun MiuixSlider(
     value: Float,
@@ -384,40 +407,8 @@ fun MiuixSlider(
         }
     }
 
-    // Function to calculate and magnetically snap values
-    val resolveValue: (Float) -> Float = remember(valueRange, steps, keyPoints, magnetThreshold) {
-        { fraction: Float ->
-            val clampedFraction = fraction.coerceIn(0f, 1f)
-            when {
-                steps > 0 -> {
-                    val stepCount = steps + 1
-                    val stepIndex = (clampedFraction * stepCount).roundToInt().coerceIn(0, stepCount)
-                    valueRange.start + (valueRange.endInclusive - valueRange.start) * stepIndex / stepCount
-                }
-                keyPoints != null && keyPoints.isNotEmpty() -> {
-                    val rangeSpan = valueRange.endInclusive - valueRange.start
-                    var closestPoint = keyPoints[0]
-                    var minDistance = Float.MAX_VALUE
-                    for (kp in keyPoints) {
-                        val kpFraction = (kp - valueRange.start) / rangeSpan
-                        val dist = abs(kpFraction - clampedFraction)
-                        if (dist < minDistance) {
-                            minDistance = dist
-                            closestPoint = kp
-                        }
-                    }
-                    if (minDistance <= magnetThreshold) {
-                        closestPoint
-                    } else {
-                        lerp(valueRange.start, valueRange.endInclusive, clampedFraction)
-                    }
-                }
-                else -> {
-                    lerp(valueRange.start, valueRange.endInclusive, clampedFraction)
-                }
-            }
-        }
-    }
+    fun resolveTouchValue(fraction: Float): Float =
+        resolveSliderValue(fraction, valueRange, steps, keyPoints.orEmpty(), magnetThreshold)
 
     // Native HyperOS / Android linear motor haptics
     var lastHapticValue by remember { mutableFloatStateOf(coercedValue) }
@@ -451,7 +442,7 @@ fun MiuixSlider(
     fun commitValue(target: Float): Boolean {
         if (!target.isFinite()) return false
         val fraction = (target - valueRange.start) / (valueRange.endInclusive - valueRange.start)
-        val next = resolveValue(fraction)
+        val next = resolveSliderValue(fraction, valueRange, steps)
         if (next == coercedValue) return false
         onValueChangeState(next)
         onValueChangeFinishedState?.invoke()
@@ -494,12 +485,12 @@ fun MiuixSlider(
                             commitValue(coercedValue + direction * step)
                         }
                         .focusable()
-                        .pointerInput(valueRange, steps, keyPoints, thumbRadiusPx) {
+                        .pointerInput(valueRange, steps, keyPoints, magnetThreshold, thumbRadiusPx) {
                             detectTapGestures { offset ->
                                 val thumbRadius = thumbRadiusPx
                                 val availableWidth = (layoutWidth - 2f * thumbRadius).coerceAtLeast(1f)
                                 val fraction = ((offset.x - thumbRadius) / availableWidth).coerceIn(0f, 1f)
-                                val newValue = resolveValue(fraction)
+                                val newValue = resolveTouchValue(fraction)
                                 onValueChangeState(newValue)
                                 triggerHapticFeedback(newValue)
                                 onValueChangeFinishedState?.invoke()
@@ -513,7 +504,7 @@ fun MiuixSlider(
                                 val thumbRadius = thumbRadiusPx
                                 val availableWidth = (layoutWidth - 2f * thumbRadius).coerceAtLeast(1f)
                                 val fraction = ((dragOffset - thumbRadius) / availableWidth).coerceIn(0f, 1f)
-                                val newValue = resolveValue(fraction)
+                                val newValue = resolveTouchValue(fraction)
                                 onValueChangeState(newValue)
                                 triggerHapticFeedback(newValue)
                             },
@@ -523,7 +514,7 @@ fun MiuixSlider(
                                 val thumbRadius = thumbRadiusPx
                                 val availableWidth = (layoutWidth - 2f * thumbRadius).coerceAtLeast(1f)
                                 val fraction = ((offset.x - thumbRadius) / availableWidth).coerceIn(0f, 1f)
-                                val newValue = resolveValue(fraction)
+                                val newValue = resolveTouchValue(fraction)
                                 onValueChangeState(newValue)
                                 triggerHapticFeedback(newValue)
                             },
