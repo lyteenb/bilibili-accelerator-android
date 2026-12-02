@@ -40,6 +40,63 @@ class BtrProxyResponseTest {
     private val backup = primary.replace("mirrorali", "mirrorcos")
 
     @Test
+    fun cachedSeekRecoversFirstRelay403WithoutRepeatingTheMediaProbe() {
+        val original = "https://native-seek.mcdn.bilivideo.com/upgcxcode/10/20/cached-seek.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val secondRelay = wrap("proxy-tf-all-tx.bilivideo.com", original)
+        val native = "https://native-seek-backup.bilivideo.com/upgcxcode/10/20/cached-seek.m4s?token=native"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val content = ByteArray(500_000) { (it % 239).toByte() }
+        run(media, "bytes=0-65535") { request ->
+            assertEquals(relay, request.url.toString())
+            rangedResponse(request, content)
+        }
+        val calls = ConcurrentLinkedQueue<Pair<String, String?>>()
+
+        val seek = run(media, "bytes=175000-495000") { request ->
+            val url = request.url.toString()
+            calls.add(url to request.header("Range"))
+            when (url) {
+                relay, secondRelay -> response(request, 403)
+                native -> rangedResponse(request, content)
+                else -> error("Unexpected upstream source: ${request.url.host}")
+            }
+        }
+
+        assertEquals("HTTP/1.1 206 Partial Content", seek.status)
+        assertArrayEquals(content.copyOfRange(175000, 495001), seek.body)
+        assertEquals(1, calls.count { it == (native to "bytes=0-65535") })
+        assertTrue(calls.any { it.first == relay && it.second != "bytes=0-65535" })
+    }
+
+    @Test
+    fun cachedSeekRejectsNativeBackupWhenItsReferenceSampleDiffers() {
+        val original = "https://native-seek.mcdn.bilivideo.com/upgcxcode/10/20/cached-seek-mismatch.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val secondRelay = wrap("proxy-tf-all-tx.bilivideo.com", original)
+        val native = "https://native-seek-backup.bilivideo.com/upgcxcode/10/20/cached-seek-mismatch.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val content = ByteArray(240_000) { (it % 239).toByte() }
+        run(media, "bytes=0-65535") { request -> rangedResponse(request, content) }
+        val nativeRanges = mutableListOf<String?>()
+
+        val seek = run(media, "bytes=130000-130100") { request ->
+            when (request.url.toString()) {
+                relay, secondRelay -> response(request, 403)
+                native -> {
+                    nativeRanges.add(request.header("Range"))
+                    rangedResponse(request, ByteArray(content.size))
+                }
+                else -> error("Unexpected upstream source: ${request.url.host}")
+            }
+        }
+
+        assertEquals("HTTP/1.1 502 Bad Gateway", seek.status)
+        assertEquals(0, seek.body.size)
+        assertEquals(listOf("bytes=0-65535"), nativeRanges)
+    }
+
+    @Test
     fun rewrittenRelay403PromotesOnlyTheSameRegionAndTrackNativeBackup() {
         val original = primary.replace("test.m4s", "auth-promote.m4s")
         val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
