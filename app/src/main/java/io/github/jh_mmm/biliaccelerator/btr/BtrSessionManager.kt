@@ -44,6 +44,7 @@ data class BtrMediaSession(
     }
     @Volatile internal var candidatePlan: BtrCandidatePlan? = null
     @Volatile internal var sample: BtrMediaSample? = null
+    @Volatile private var lastSuccessfulAuthFallback: String? = null
     internal val routeMetrics = BtrRouteMetrics()
     private val verificationSlots = Array(16) { Semaphore(1, true) }
 
@@ -79,6 +80,19 @@ data class BtrMediaSession(
     @Synchronized
     internal fun rejectUrl(url: String) {
         rejectedUrls[url] = monotonicMillis() + 10_000L
+        if (lastSuccessfulAuthFallback == url) lastSuccessfulAuthFallback = null
+    }
+
+    internal fun hasSuccessfulAuthFallback(url: String): Boolean = lastSuccessfulAuthFallback == url
+
+    @Synchronized
+    internal fun recordSuccessfulAuthFallback(url: String) {
+        if (!isUrlRejected(url)) lastSuccessfulAuthFallback = url
+    }
+
+    @Synchronized
+    internal fun forgetSuccessfulAuthFallback(url: String) {
+        if (lastSuccessfulAuthFallback == url) lastSuccessfulAuthFallback = null
     }
 
     @Synchronized

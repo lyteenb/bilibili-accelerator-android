@@ -235,13 +235,12 @@ class MainActivity : ComponentActivity() {
                     snapshot = snapshot,
                     config = config,
                     onConfigChange = { newConfig ->
-                        currentConfig.value = newConfig
-                        DebugEventBuffer.setEnabled(newConfig.enableDebugLogging)
-                        StatsProvider.saveConfig(this@MainActivity, newConfig)
+                        val savedConfig = StatsProvider.saveConfig(this@MainActivity, newConfig)
+                        currentConfig.value = savedConfig
                         DebugEventBuffer.record(
                             "CONFIG",
-                            "updated enabled=${newConfig.enabled} blockPcdn=${newConfig.blockPcdn} " +
-                                "btr=${newConfig.enableBtr} target=${newConfig.targetHost}"
+                            "updated enabled=${savedConfig.enabled} blockPcdn=${savedConfig.blockPcdn} " +
+                                "btr=${savedConfig.enableBtr} target=${savedConfig.targetHost}"
                         )
                     },
                     uiPreferences = uiPreferences,

@@ -174,10 +174,12 @@ class StatsProvider : ContentProvider() {
             )
         }
 
-        fun saveConfig(context: Context, config: AcceleratorConfig) {
+        fun saveConfig(context: Context, requestedConfig: AcceleratorConfig): AcceleratorConfig {
             val sp = context.getSharedPreferences(PREFS_CONFIG, Context.MODE_PRIVATE)
-            val customPool = BiliAcceleratorCore.normalizeCustomCdnPool(
-                config.customCdnPool, BiliAcceleratorCore.resolveProxyHost(config)
+            val proxyHost = BiliAcceleratorCore.resolveProxyHost(requestedConfig)
+            val config = requestedConfig.copy(
+                proxyHost = proxyHost,
+                customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(requestedConfig.customCdnPool, proxyHost)
             )
             sp.edit()
                 .putBoolean(KEY_ENABLED, config.enabled)
@@ -195,7 +197,7 @@ class StatsProvider : ContentProvider() {
                 .putInt(KEY_BTR_CONCURRENCY, config.btrConcurrency)
                 .putBoolean(KEY_BTR_AUTO_CHUNK_SIZE, config.btrAutoChunkSize)
                 .putInt(KEY_BTR_CHUNK_SIZE_KB, config.btrChunkSizeKb)
-                .putString(KEY_CUSTOM_CDN_POOL, gson.toJson(customPool))
+                .putString(KEY_CUSTOM_CDN_POOL, gson.toJson(config.customCdnPool))
                 .putInt(KEY_BTR_CDN_POOL_SIZE, config.btrCdnPoolSize)
                 .putBoolean(KEY_ENABLE_EPISODE_ACCELERATION, config.enableEpisodeAcceleration)
                 .putBoolean(KEY_ENABLE_DEBUG_LOGGING, config.enableDebugLogging)
@@ -204,6 +206,7 @@ class StatsProvider : ContentProvider() {
             runCatching {
                 context.contentResolver.notifyChange(CONTENT_URI, null)
             }
+            return config
         }
     }
 

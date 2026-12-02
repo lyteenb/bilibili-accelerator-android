@@ -399,9 +399,16 @@ object BtrChunkEngine {
         val stream = source.stream
         val plan = session.candidatePlan
         val authFallback = plan?.authFallbackUrl
-        val provenFallback = authFallback?.takeIf { session.sample?.isVerified(it) == true }
-        val candidates = (listOf(provenFallback ?: session.primaryUrl) + (plan?.backupUrls ?: session.backupUrls))
+        val preferredFallback = authFallback?.takeIf {
+            session.hasSuccessfulAuthFallback(it) && session.sample?.isVerified(it) == true &&
+                !session.isUrlRejected(it) && !isHostPenalized(extractHostname(it))
+        }
+        val originalCandidates = (listOf(session.primaryUrl) + (plan?.backupUrls ?: session.backupUrls))
             .filter(BtrHttpSafety::isAllowedUpstreamUrl).distinct()
+        val candidates = if (preferredFallback == null) originalCandidates else {
+            val nodeLimit = session.config?.btrCdnPoolSize?.coerceIn(1, 32) ?: 9
+            orderedUrls(listOf(preferredFallback) + originalCandidates, session).take(nodeLimit)
+        }
         val synthesized = plan?.synthesizedUrls.orEmpty()
         val primaryRelay = session.primaryUrl.takeIf(BiliAcceleratorCore::isRelayWrapper)
             ?.let(BiliAcceleratorCore::unwrapRelayUrl)
@@ -456,7 +463,7 @@ object BtrChunkEngine {
         } else {
             probeMedia(
                 source, probeCandidates.filterNot { it == attemptedDirect }, range, probeSize, out,
-                authFallback = authFallback.takeUnless { provenFallback != null }
+                authFallback = authFallback.takeUnless { preferredFallback != null }
             )
         }
 
@@ -504,7 +511,7 @@ object BtrChunkEngine {
             val candidate = BtrMediaSample(total, probe.offset, probeBytes.copyOf(minOf(probeBytes.size, PROBE_PREFIX_BYTES)))
             session.cacheSample(candidate, contentType, probe.sourceUrl)
         } else cached?.takeIf { it.totalLength == total }
-        val seekAuthFallback = if (probeBytes == null && provenFallback == null &&
+        val seekAuthFallback = if (probeBytes == null && preferredFallback == null &&
             sample != null && sample.bytes.size >= MIN_FALLBACK_SAMPLE_BYTES
         ) {
             authFallback?.let(::SeekAuthFallback)
@@ -543,6 +550,8 @@ object BtrChunkEngine {
                 source.trace?.bodyWritten(length, chunk = true)
                 out.flush()
                 stats.recordChunk(probe.host, length.toLong(), probe.latency)
+                probe.sourceUrl?.takeIf { it == source.attemptedAuthFallbackUrl }
+                    ?.let(session::recordSuccessfulAuthFallback)
                 offset += length
             }
             val chunkCandidates = if (probe.sourceUrl != null && probe.sourceUrl == source.attemptedAuthFallbackUrl) {
@@ -732,11 +741,13 @@ object BtrChunkEngine {
         orderedRoutes: List<String>,
         deadlineNanos: Long? = null,
         slotWaitNanos: Long = probeSlotWaitNanos,
+        seekFallback: SeekAuthFallback? = null,
         attempt: (String) -> T?
     ): T? {
         val waiting = orderedRoutes.toMutableList()
         var waitStarted: Long? = null
-        while (waiting.isNotEmpty() && !source.stream.isClosed) {
+        var seekFallbackQueued = false
+        while (!source.stream.isClosed) {
             val candidates = waiting.iterator()
             while (candidates.hasNext() && !source.stream.isClosed) {
                 if (deadlineNanos != null && System.nanoTime() - deadlineNanos >= 0L) return null
@@ -747,7 +758,14 @@ object BtrChunkEngine {
                     // Try the remaining candidates before waiting for a slot.
                 }
             }
-            if (waiting.isEmpty() || source.stream.isClosed) break
+            if (source.stream.isClosed) break
+            // Another in-flight chunk can authorize the fallback while we are waiting for a host slot.
+            if (!seekFallbackQueued && seekFallback?.isAllowed() == true) {
+                waiting.add(0, seekFallback.url)
+                seekFallbackQueued = true
+                continue
+            }
+            if (waiting.isEmpty()) break
             val now = System.nanoTime()
             val start = waitStarted ?: now.also { waitStarted = it }
             val remaining = slotWaitNanos - (now - start)
@@ -1049,6 +1067,7 @@ object BtrChunkEngine {
                     source.session.routeMetrics.record(url, buffer.bytes.size - prefix, elapsed)
                     markHealthy(url)
                     if (url == fallback) source.session.armDirectFallback()
+                    if (url == seekFallback?.url) source.session.recordSuccessfulAuthFallback(url)
                     if (prefix > 0) source.trace?.resumed()
                     DownloadedChunk(buffer.bytes, response.request.url.host, TimeUnit.NANOSECONDS.toMillis(elapsed))
                 }
@@ -1067,20 +1086,11 @@ object BtrChunkEngine {
         }
 
         // Busy routes share a bounded wait. A ready alternate can serve a whole, prefix-checked chunk.
-        var deferredSeekFallback = false
         firstAvailableRoute(
-            source, ordered + listOfNotNull(fallback, seekFallback?.url),
-            slotWaitNanos = chunkSlotWaitNanos
+            source, ordered + listOfNotNull(fallback), slotWaitNanos = chunkSlotWaitNanos,
+            seekFallback = seekFallback
         ) { url ->
-            if (seekFallback != null && url == seekFallback.url && !seekFallback.isAllowed()) {
-                deferredSeekFallback = true
-                return@firstAvailableRoute null
-            }
-            val chunk = download(url)
-            // A busy primary can return 403 after the inactive fallback was skipped on the first pass.
-            if (chunk == null && deferredSeekFallback && url == source.session.primaryUrl &&
-                seekFallback?.isAllowed() == true
-            ) download(seekFallback.url) else chunk
+            download(url)
         }?.let { return it }
 
         val resume = buffer.resume() ?: return null
@@ -1169,6 +1179,7 @@ object BtrChunkEngine {
 
     private fun handleStatus(source: SourceRequest, url: String, response: Response) {
         if (source.stream.isClosed) return
+        if (source.session.hasSuccessfulAuthFallback(url)) source.session.forgetSuccessfulAuthFallback(url)
         val code = response.code
         if (code == 403 || code == 401) {
             if (code == 403) source.recordForbidden(url)

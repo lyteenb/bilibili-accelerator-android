@@ -34,10 +34,116 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class BtrProxyResponseTest {
     private val primary = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/20/test.m4s"
     private val backup = primary.replace("mirrorali", "mirrorcos")
+
+    @Test
+    fun sampleVerificationAloneDoesNotReplaceTheWorkingRelay() {
+        val original = "https://sample-only.mcdn.bilivideo.com/upgcxcode/10/20/sample-only.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val secondRelay = wrap("proxy-tf-all-tx.bilivideo.com", original)
+        val native = "https://sample-only-backup.bilivideo.com/upgcxcode/10/20/sample-only.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val content = ByteArray(240_000) { (it % 251).toByte() }
+        val sample = BtrMediaSample(content.size.toLong(), 0, content.copyOfRange(0, 65536))
+        media.cacheSample(sample, "video/mp4", relay).markVerified(native)
+        val calls = mutableListOf<String>()
+
+        val seek = run(media, "bytes=130000-130099") { request ->
+            calls.add(request.url.toString())
+            when (request.url.toString()) {
+                relay -> rangedResponse(request, content)
+                native -> response(request, 403)
+                secondRelay -> response(request, 404)
+                else -> error("Unexpected upstream source")
+            }
+        }
+
+        assertArrayEquals(content.copyOfRange(130000, 130100), seek.body)
+        assertEquals(listOf(relay), calls)
+    }
+
+    @Test
+    fun failedPreferredBackupCanFallBackToTheRecoveredRelay() {
+        val original = "https://recover-relay.mcdn.bilivideo.com/upgcxcode/10/20/recover-relay.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val native = "https://recover-relay-backup.bilivideo.com/upgcxcode/10/20/recover-relay.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val content = ByteArray(240_000) { (it % 251).toByte() }
+        val sample = BtrMediaSample(content.size.toLong(), 0, content.copyOfRange(0, 65536))
+        media.cacheSample(sample, "video/mp4", relay).markVerified(native)
+        media.recordSuccessfulAuthFallback(native)
+        val calls = mutableListOf<String>()
+
+        val seek = run(media, "bytes=130000-130099") { request ->
+            calls.add(request.url.toString())
+            if (request.url.toString() == native) response(request, 404) else rangedResponse(request, content)
+        }
+
+        assertEquals(listOf(native, relay), calls)
+        assertArrayEquals(content.copyOfRange(130000, 130100), seek.body)
+        assertFalse(media.hasSuccessfulAuthFallback(native))
+        run(media, "bytes=140000-140099") { request ->
+            assertEquals(relay, request.url.toString())
+            rangedResponse(request, content)
+        }
+    }
+
+    @Test(timeout = 8500)
+    fun waitingFirstChunkSeesNativeFallbackAuthorizedByLaterChunk() {
+        val original = "https://parallel-403.mcdn.bilivideo.com/upgcxcode/10/20/parallel-403.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val backupRelayHost = "proxy-tf-all-tx.bilivideo.com"
+        val native = "https://parallel-403-backup.bilivideo.com/upgcxcode/10/20/parallel-403.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val content = ByteArray(480_000) { (it % 251).toByte() }
+        run(media, "bytes=0-65535") { request -> rangedResponse(request, content) }
+        val firstWorker = AtomicReference<Thread>()
+        val laterStarted = CountDownLatch(1)
+        val observedSlotWait = AtomicBoolean()
+
+        BtrCallRegistry().open("held-parallel-403-relay").use { holder ->
+            val leases = List(4) {
+                requireNotNull(BtrHttpClient.acquireHost(backupRelayHost, false, holder, wait = false))
+            }
+            try {
+                val seek = run(media, "bytes=175000-410000") { request ->
+                    when (request.url.toString()) {
+                        relay -> if (request.header("Range")?.startsWith("bytes=175000-") == true) {
+                            firstWorker.set(Thread.currentThread())
+                            check(laterStarted.await(2, TimeUnit.SECONDS))
+                            response(request, 404)
+                        } else {
+                            laterStarted.countDown()
+                            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                            while (System.nanoTime() - deadline < 0L) {
+                                if (firstWorker.get()?.stackTrace?.any {
+                                        it.className == "java.util.concurrent.TimeUnit" && it.methodName == "sleep"
+                                    } == true
+                                ) {
+                                    observedSlotWait.set(true)
+                                    break
+                                }
+                                Thread.sleep(5)
+                            }
+                            response(request, 403)
+                        }
+                        native -> rangedResponse(request, content)
+                        else -> error("Unexpected upstream source")
+                    }
+                }
+
+                assertTrue("The first chunk must be waiting before the later 403", observedSlotWait.get())
+                assertArrayEquals(content.copyOfRange(175000, 410001), seek.body)
+            } finally {
+                leases.forEach { it.close() }
+            }
+        }
+    }
 
     @Test
     fun cachedSeekRecoversFirstRelay403WithoutRepeatingTheMediaProbe() {
