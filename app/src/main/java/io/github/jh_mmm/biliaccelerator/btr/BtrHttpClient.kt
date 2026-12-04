@@ -5,6 +5,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.URI
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.Semaphore
@@ -42,11 +45,17 @@ internal object BtrHttpClient {
             .connectionPool(ConnectionPool(maxIdle, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .dns(SafeDns)
+            .proxy(Proxy.NO_PROXY)
             .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
             .readTimeout(readMs, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .retryOnConnectionFailure(false)
             .build()
+
+    internal fun canUseDirectRoute(url: String): Boolean = runCatching {
+        val routes = ProxySelector.getDefault()?.select(URI(url)).orEmpty()
+        routes.isEmpty() || routes.all { it.type() == Proxy.Type.DIRECT }
+    }.getOrDefault(false)
 
     fun acquireHost(
         host: String,

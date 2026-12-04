@@ -53,6 +53,7 @@ internal object BtrHttpSafety {
     fun upstreamRejectionReason(raw: String): String? {
         val url = raw.toHttpUrlOrNull() ?: return "invalid URL"
         if (url.scheme != "https") return "scheme must be https"
+        if (url.port != 443) return "upstream port must be 443"
         if (url.username.isNotEmpty() || url.password.isNotEmpty()) return "embedded credentials are not allowed"
         val host = url.host.trim()
         if (host.isEmpty()) return "empty host"

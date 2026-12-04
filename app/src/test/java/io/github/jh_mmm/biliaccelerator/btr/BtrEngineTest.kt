@@ -28,7 +28,7 @@ class BtrEngineTest {
         )
 
         val sessionId = BtrSessionManager.register(primary, backups, isAudio = false)
-        assertTrue("Session ID must not be blank", sessionId.isNotBlank())
+        assertTrue("Session ID must not be blank", !sessionId.isNullOrBlank())
 
         val session = BtrSessionManager.get(sessionId)
         assertNotNull("Session must be retrievable", session)
@@ -51,7 +51,7 @@ class BtrEngineTest {
     fun testBuilderSessionBindingAndDynamicBackupUpdate() {
         val primary = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/12345.m4s"
         val dummyBuilder = Any()
-        val sessionId = BtrSessionManager.register(primary)
+        val sessionId = requireNotNull(BtrSessionManager.register(primary))
 
         BtrSessionManager.bindBuilderSession(dummyBuilder, sessionId)
         assertEquals(sessionId, BtrSessionManager.getSessionForBuilder(dummyBuilder))
@@ -72,7 +72,7 @@ class BtrEngineTest {
         val officialBackups = listOf(
             "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/77/88/live-isolation-vod.m4s"
         )
-        val sessionId = BtrSessionManager.register(primary, officialBackups)
+        val sessionId = requireNotNull(BtrSessionManager.register(primary, officialBackups))
         assertEquals(officialBackups, BtrSessionManager.get(sessionId)?.backupUrls)
 
         BtrSessionManager.updateBackups(
@@ -93,6 +93,36 @@ class BtrEngineTest {
             officialBackups,
             BtrSessionManager.get(sessionId)?.backupUrls
         )
+    }
+
+    @Test
+    fun sessionRouteLimitCountsDistinctActiveHosts() {
+        val url = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/candidate-cap.m4s"
+        val media = requireNotNull(BtrSessionManager.get(BtrSessionManager.register(
+            url, config = io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig(btrCdnPoolSize = 2)
+        )))
+        requireNotNull(media.acquireRoute("primary")).use {
+            requireNotNull(media.acquireRoute("primary")).use {
+                requireNotNull(media.acquireRoute("backup")).use {
+                    assertEquals(null, media.acquireRoute("reserve"))
+                }
+            }
+            requireNotNull(media.acquireRoute("reserve")).close()
+        }
+    }
+
+    @Test
+    fun inFlightSessionSurvivesRegistrationPressureAndExpiresAfterIdle() {
+        val url = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/session-lease.m4s"
+        val activeId = requireNotNull(BtrSessionManager.register(url))
+        requireNotNull(BtrSessionManager.acquire(activeId)).use { lease ->
+            lease.session.lastAccessed.set(0)
+            repeat(52) { assertNotNull(BtrSessionManager.register(url)) }
+            assertEquals(lease.session, BtrSessionManager.get(activeId))
+        }
+        val idle = requireNotNull(BtrSessionManager.get(activeId))
+        val beyondIdleTtl = idle.lastAccessed.get() + 30 * 60 * 1000L
+        assertEquals(null, BtrSessionManager.get(activeId, now = beyondIdleTtl))
     }
 
     @Test

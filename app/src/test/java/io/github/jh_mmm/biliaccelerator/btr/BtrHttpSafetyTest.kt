@@ -54,6 +54,7 @@ class BtrHttpSafetyTest {
         assertTrue(BtrHttpSafety.isAllowedUpstreamUrl("https://video-sea.bstarstatic.com/upgcxcode/1.m4s"))
 
         assertFalse(BtrHttpSafety.isAllowedUpstreamUrl("http://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1.m4s"))
+        assertFalse(BtrHttpSafety.isAllowedUpstreamUrl("https://upos-sz-mirrorcos.bilivideo.com:8443/upgcxcode/1.m4s"))
         assertFalse(BtrHttpSafety.isAllowedUpstreamUrl("https://example.com/upgcxcode/1.m4s"))
         assertFalse(BtrHttpSafety.isAllowedUpstreamUrl("http://112.34.56.78:8080/upgcxcode/1.m4s"))
         assertFalse(BtrHttpSafety.isAllowedUpstreamUrl("https://127.0.0.1:1234/stream/abc.m4s"))

@@ -27,7 +27,7 @@ data class BtrMediaSession(
     val originalUrl: String = primaryUrl,
     internal val config: AcceleratorConfig? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val lastAccessed: AtomicLong = AtomicLong(System.currentTimeMillis()),
+    val lastAccessed: AtomicLong = AtomicLong(monotonicMillis()),
     @Volatile var totalLength: Long = -1L,
     @Volatile var contentType: String? = null
 ) {
@@ -45,18 +45,40 @@ data class BtrMediaSession(
     @Volatile internal var candidatePlan: BtrCandidatePlan? = null
     @Volatile internal var sample: BtrMediaSample? = null
     @Volatile private var lastSuccessfulAuthFallback: String? = null
+    @Volatile private var primaryForbiddenUntil = 0L
+    // Accessed only under the session registry lock.
+    internal var inFlightRequests = 0
     internal val routeMetrics = BtrRouteMetrics()
+    private val activeRoutes = mutableMapOf<String, Int>()
+    private val routeLimit = config?.btrCdnPoolSize?.coerceIn(1, 32) ?: 9
     private val verificationSlots = Array(16) { Semaphore(1, true) }
 
     internal fun verificationSlot(url: String): Semaphore =
         verificationSlots[Math.floorMod(url.hashCode(), verificationSlots.size)]
+
+    internal fun acquireRoute(host: String): AutoCloseable? = synchronized(activeRoutes) {
+        val active = activeRoutes[host]
+        if (active == null && activeRoutes.size >= routeLimit) return null
+        activeRoutes[host] = (active ?: 0) + 1
+        AutoCloseable {
+            synchronized(activeRoutes) {
+                val count = activeRoutes.getValue(host)
+                if (count == 1) activeRoutes.remove(host) else activeRoutes[host] = count - 1
+            }
+        }
+    }
     @Volatile private var fallbackUntil = 0L
     private val rejectedUrls = object : LinkedHashMap<String, Long>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 64
     }
 
     @Synchronized
-    internal fun cacheSample(candidate: BtrMediaSample, type: String, sourceUrl: String?): BtrMediaSample {
+    internal fun cacheSample(
+        candidate: BtrMediaSample,
+        type: String,
+        sourceUrl: String,
+        resource: BtrVerifiedResource
+    ): BtrMediaSample {
         val previous = sample
         val matching = previous?.takeIf {
             it.totalLength == candidate.totalLength && it.start == candidate.start &&
@@ -73,13 +95,24 @@ data class BtrMediaSession(
 
         // A fresh response must check alternate sources against the bytes it is about to serve.
         val reference = matching ?: candidate
-        sourceUrl?.let(reference::markVerified)
+        reference.markVerified(sourceUrl, resource)
         return reference
+    }
+
+    internal fun recordPrimaryForbidden(now: Long = monotonicMillis()) {
+        primaryForbiddenUntil = now + URL_REJECTION_MS
+    }
+
+    internal fun hasRecentPrimaryForbidden(now: Long = monotonicMillis()): Boolean =
+        primaryForbiddenUntil != 0L && now < primaryForbiddenUntil
+
+    internal fun clearPrimaryForbidden() {
+        primaryForbiddenUntil = 0L
     }
 
     @Synchronized
     internal fun rejectUrl(url: String) {
-        rejectedUrls[url] = monotonicMillis() + 10_000L
+        rejectedUrls[url] = monotonicMillis() + URL_REJECTION_MS
         if (lastSuccessfulAuthFallback == url) lastSuccessfulAuthFallback = null
     }
 
@@ -123,6 +156,9 @@ data class BtrMediaSession(
         BtrSessionManager.clearDirectFallback(originalUrl, expected)
     }
 
+    private companion object {
+        const val URL_REJECTION_MS = 10_000L
+    }
 }
 
 internal data class BtrCandidatePlan(
@@ -143,6 +179,17 @@ object BtrSessionManager {
 
     private val sessions = ConcurrentHashMap<String, BtrMediaSession>()
     private val builderSessionMap = Collections.synchronizedMap(WeakHashMap<Any, String>())
+
+    internal class SessionLease(val session: BtrMediaSession) : AutoCloseable {
+        private var closed = false
+
+        @Synchronized
+        override fun close() {
+            if (closed) return
+            closed = true
+            release(session)
+        }
+    }
 
     private const val MAX_DIRECT_FALLBACKS = 128
     private data class FallbackKey(val host: String, val media: BiliAcceleratorCore.MediaIdentity)
@@ -187,8 +234,9 @@ object BtrSessionManager {
         isEpisode: Boolean = false,
         config: AcceleratorConfig? = null,
         originalUrl: String = primaryUrl
-    ): String {
+    ): String? {
         cleanupStaleSessions()
+        if (sessions.size >= MAX_SESSIONS) return null
         val id = UUID.randomUUID().toString().replace("-", "")
         val plan = buildCandidatePlan(primaryUrl, backupUrls, config, isEpisode, originalUrl)
         val referer = if (isEpisode) BANGUMI_REFERER else DEFAULT_REFERER
@@ -315,10 +363,28 @@ object BtrSessionManager {
         return builderSessionMap[builder]
     }
 
-    fun get(sessionId: String): BtrMediaSession? {
-        val s = sessions[sessionId]
-        s?.lastAccessed?.set(System.currentTimeMillis())
-        return s
+    @Synchronized
+    internal fun get(sessionId: String?, now: Long = monotonicMillis()): BtrMediaSession? {
+        val session = sessionId?.let(sessions::get) ?: return null
+        if (isIdleExpired(session, now)) {
+            sessions.remove(session.sessionId, session)
+            return null
+        }
+        session.lastAccessed.set(now)
+        return session
+    }
+
+    @Synchronized
+    internal fun acquire(sessionId: String): SessionLease? =
+        get(sessionId)?.let { session ->
+            session.inFlightRequests++
+            SessionLease(session)
+        }
+
+    @Synchronized
+    private fun release(session: BtrMediaSession) {
+        session.inFlightRequests--
+        session.lastAccessed.set(monotonicMillis())
     }
 
     fun updateBackups(sessionId: String, backups: List<String>) {
@@ -462,11 +528,11 @@ object BtrSessionManager {
     }
 
     private fun cleanupStaleSessions() {
-        val now = System.currentTimeMillis()
+        val now = monotonicMillis()
         val iterator = sessions.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (now - entry.value.lastAccessed.get() > SESSION_TTL_MS) {
+            if (isIdleExpired(entry.value, now)) {
                 iterator.remove()
             }
         }
@@ -475,8 +541,12 @@ object BtrSessionManager {
         // Evict the least-recently-used session if a burst of active streams
         // would otherwise grow the in-memory session map without bound.
         while (sessions.size >= MAX_SESSIONS) {
-            val oldest = sessions.entries.minByOrNull { it.value.lastAccessed.get() } ?: break
+            val oldest = sessions.entries.asSequence().filter { it.value.inFlightRequests == 0 }
+                .minByOrNull { it.value.lastAccessed.get() } ?: break
             sessions.remove(oldest.key, oldest.value)
         }
     }
+
+    private fun isIdleExpired(session: BtrMediaSession, now: Long): Boolean =
+        session.inFlightRequests == 0 && now - session.lastAccessed.get() >= SESSION_TTL_MS
 }

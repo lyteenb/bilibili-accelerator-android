@@ -15,6 +15,7 @@ object BtrLocalProxyServer {
     private const val TAG = "BiliAccelerator-Proxy"
     private const val MAX_CONCURRENT_CLIENTS = 16
     private const val SOCKET_TIMEOUT_MS = 15_000
+    private val progressTimeoutNanos = TimeUnit.SECONDS.toNanos(32)
 
     private data class Parameters(
         val concurrency: Int,
@@ -138,28 +139,32 @@ object BtrLocalProxyServer {
                 sendError(output, 400, "Bad Request")
                 return
             }
-            val session = BtrSessionManager.get(sessionId)
-            if (session == null) {
+            val lease = BtrSessionManager.acquire(sessionId)
+            if (lease == null) {
                 sendError(output, 404, "Not Found")
                 return
             }
-            val head = request.method == "HEAD"
-            val range = if (head) BtrRangeRequest.Full else BtrRangeRequest.parse(request.headers["range"])
-            if (range == null) {
-                val trace = BtrRequestTrace.start(session, head, partial = true)
-                if (sendError(output, 416, "Range Not Satisfiable", session.totalLength)) trace?.response(416)
-                trace?.finish()
-                return
-            }
-            val stream = openStream(proxy, socket, sessionId) ?: return
-            stream.use {
-                val userAgent = request.headers["user-agent"]?.takeIf(::isUpstreamHeader)?.take(1024)
-                val referer = request.headers["referer"]
-                BtrChunkEngine.pipeStream(
-                    session, range, head, output, stream,
-                    config.concurrency, config.chunkSizeKb, config.autoConcurrency, config.autoChunkSize,
-                    proxy.server.localPort, userAgent, referer
-                )
+            lease.use {
+                val session = lease.session
+                val head = request.method == "HEAD"
+                val range = if (head) BtrRangeRequest.Full else BtrRangeRequest.parse(request.headers["range"])
+                if (range == null) {
+                    val trace = BtrRequestTrace.start(session, head, partial = true)
+                    if (sendError(output, 416, "Range Not Satisfiable", session.totalLength)) trace?.response(416)
+                    trace?.finish()
+                    return
+                }
+                val stream = openStream(proxy, socket, sessionId) ?: return
+                stream.use {
+                    downstream.attachStream(stream, progressTimeoutNanos)
+                    val userAgent = request.headers["user-agent"]?.takeIf(::isUpstreamHeader)?.take(1024)
+                    val referer = request.headers["referer"]
+                    BtrChunkEngine.pipeStream(
+                        session, range, head, output, stream,
+                        config.concurrency, config.chunkSizeKb, config.autoConcurrency, config.autoChunkSize,
+                        proxy.server.localPort, userAgent, referer
+                    )
+                }
             }
         } catch (_: HttpRequestTooLargeException) {
             sendError(output, 431, "Request Header Fields Too Large")

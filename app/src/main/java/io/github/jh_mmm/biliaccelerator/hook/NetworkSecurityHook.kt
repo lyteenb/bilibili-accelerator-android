@@ -1,6 +1,7 @@
 package io.github.jh_mmm.biliaccelerator.hook
 
 import android.util.Log
+import android.security.NetworkSecurityPolicy
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -20,6 +21,10 @@ object NetworkSecurityHook {
 
     internal fun allowsBtrCleartext(host: String?, activeProxyPort: Int): Boolean =
         activeProxyPort > 0 && (host == "127.0.0.1" || host == "127.0.0.1:$activeProxyPort")
+
+    internal fun permitsLoopback(): Boolean = runCatching {
+        NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1")
+    }.getOrDefault(false)
 
     internal fun collectHostPolicyMethods(policy: Class<*>): List<Method> =
         generateSequence(policy) { it.superclass }

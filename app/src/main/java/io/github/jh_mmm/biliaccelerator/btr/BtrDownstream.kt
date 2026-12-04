@@ -13,10 +13,23 @@ internal class BtrDownstream(
     private val clock: () -> Long = System::nanoTime
 ) : AutoCloseable {
     private var deadline: Long? = clock() + timeoutNanos
+    private var stream: BtrCallRegistry.Stream? = null
+    private var progressTimeoutNanos = timeoutNanos
 
     @Synchronized
     fun headersRead() {
         deadline = null
+    }
+
+    @Synchronized
+    fun attachStream(value: BtrCallRegistry.Stream, progressTimeout: Long) {
+        if (socket.isClosed) {
+            value.close()
+            return
+        }
+        stream = value
+        progressTimeoutNanos = progressTimeout
+        deadline = clock() + progressTimeoutNanos
     }
 
     @Synchronized
@@ -45,9 +58,15 @@ internal class BtrDownstream(
         } catch (error: IOException) {
             throw BtrDownstreamWriteException(error)
         } finally {
-            synchronized(this) { deadline = null }
+            synchronized(this) { deadline = stream?.let { clock() + progressTimeoutNanos } }
         }
     }
 
-    override fun close() = socket.close()
+    @Synchronized
+    override fun close() {
+        deadline = null
+        stream?.close()
+        stream = null
+        socket.close()
+    }
 }

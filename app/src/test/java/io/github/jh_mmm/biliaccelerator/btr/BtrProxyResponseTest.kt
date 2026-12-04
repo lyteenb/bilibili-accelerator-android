@@ -50,7 +50,8 @@ class BtrProxyResponseTest {
         val media = session(relay, listOf(native), original, maxNodes = 2)
         val content = ByteArray(240_000) { (it % 251).toByte() }
         val sample = BtrMediaSample(content.size.toLong(), 0, content.copyOfRange(0, 65536))
-        media.cacheSample(sample, "video/mp4", relay).markVerified(native)
+        media.cacheSample(sample, "video/mp4", relay, BtrVerifiedResource(relay.toHttpUrl()))
+            .markVerified(native, BtrVerifiedResource(native.toHttpUrl()))
         val calls = mutableListOf<String>()
 
         val seek = run(media, "bytes=130000-130099") { request ->
@@ -75,7 +76,8 @@ class BtrProxyResponseTest {
         val media = session(relay, listOf(native), original, maxNodes = 2)
         val content = ByteArray(240_000) { (it % 251).toByte() }
         val sample = BtrMediaSample(content.size.toLong(), 0, content.copyOfRange(0, 65536))
-        media.cacheSample(sample, "video/mp4", relay).markVerified(native)
+        media.cacheSample(sample, "video/mp4", relay, BtrVerifiedResource(relay.toHttpUrl()))
+            .markVerified(native, BtrVerifiedResource(native.toHttpUrl()))
         media.recordSuccessfulAuthFallback(native)
         val calls = mutableListOf<String>()
 
@@ -102,7 +104,8 @@ class BtrProxyResponseTest {
         val media = session(relay, listOf(native), original, maxNodes = 2)
         val content = ByteArray(240_000) { (it % 251).toByte() }
         val sample = BtrMediaSample(content.size.toLong(), 0, content.copyOfRange(0, 65536))
-        media.cacheSample(sample, "video/mp4", relay).markVerified(native)
+        media.cacheSample(sample, "video/mp4", relay, BtrVerifiedResource(relay.toHttpUrl()))
+            .markVerified(native, BtrVerifiedResource(native.toHttpUrl()))
         media.recordSuccessfulAuthFallback(native)
         val calls = ConcurrentLinkedQueue<String>()
 
@@ -982,6 +985,78 @@ class BtrProxyResponseTest {
         assertEquals(listOf("bytes=4-131075", "bytes=4-131075", "bytes=65540-131075"), calls.map { it.header("Range") })
         assertNull(calls[1].header("If-Range"))
         assertEquals(tag, calls[2].header("If-Range"))
+    }
+
+    @Test
+    fun cachedSeekPreserves403WhenAllEligibleRoutesAreForbidden() {
+        val original = "https://seek-auth.mcdn.bilivideo.com/upgcxcode/10/20/seek-auth.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val native = "https://seek-auth-backup.bilivideo.com/upgcxcode/10/20/seek-auth.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val data = ByteArray(240_000) { it.toByte() }
+        val sample = BtrMediaSample(data.size.toLong(), 0, data.copyOf(65_536))
+        media.cacheSample(sample, "video/mp4", relay, BtrVerifiedResource(relay.toHttpUrl()))
+
+        val seek = run(media, "bytes=130000-130099") { response(it, 403) }
+
+        assertEquals("HTTP/1.1 403 Forbidden", seek.status)
+        assertEquals(0, seek.body.size)
+    }
+
+    @Test
+    fun repeatedSeekCanUseNativeFallbackWhilePrimaryIsInAuthCooldown() {
+        val original = "https://seek-recover.mcdn.bilivideo.com/upgcxcode/10/20/seek-recover.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val native = "https://seek-recover-backup.bilivideo.com/upgcxcode/10/20/seek-recover.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val data = ByteArray(240_000) { it.toByte() }
+        val sample = BtrMediaSample(data.size.toLong(), 0, data.copyOf(65_536))
+        media.cacheSample(sample, "video/mp4", relay, BtrVerifiedResource(relay.toHttpUrl()))
+        val first = run(media, "bytes=130000-130099") {
+            response(it, if (it.url.toString() == relay) 403 else 404)
+        }
+        assertEquals("HTTP/1.1 502 Bad Gateway", first.status)
+
+        val next = run(media, "bytes=130000-130099") {
+            if (it.url.toString() == native) rangedResponse(it, data) else response(it, 404)
+        }
+
+        assertEquals("HTTP/1.1 206 Partial Content", next.status)
+        assertArrayEquals(data.copyOfRange(130000, 130100), next.body)
+    }
+
+    @Test
+    fun coldSeekTriesRangeCapableBackupBeforeForwardingWholeBody() {
+        val initial = primary.replace("test.m4s", "cold-range.m4s")
+        val alternate = backup.replace("test.m4s", "cold-range.m4s")
+        val media = session(initial, listOf(alternate), maxNodes = 2)
+        val bytes = ByteArray(180_000) { it.toByte() }
+
+        val seek = run(media, "bytes=1000-1099") {
+            if (it.url.toString() == initial) response(it, 200, bytes) else rangedResponse(it, bytes)
+        }
+
+        assertEquals("HTTP/1.1 206 Partial Content", seek.status)
+        assertArrayEquals(bytes.copyOfRange(1000, 1100), seek.body)
+    }
+
+    @Test
+    fun ordinaryChunkCannotUseAnotherFinalResourceAfterSampleVerification() {
+        val origin = primary.replace("test.m4s", "verified-redirect.m4s")
+        val verified = origin.replace("mirrorali", "verified-edge")
+        val unexpected = origin.replace("mirrorali", "changed-edge")
+        val media = session(origin, maxNodes = 1)
+        val data = ByteArray(180_000) { it.toByte() }
+        val sample = BtrMediaSample(data.size.toLong(), 0, data.copyOf(65_536))
+        media.cacheSample(sample, "video/mp4", origin, BtrVerifiedResource(verified.toHttpUrl(), "\"sample\""))
+
+        val seek = run(media, "bytes=130000-130099") {
+            if (it.url.toString() == origin) response(it, 302, location = unexpected)
+            else rangedResponse(it, ByteArray(data.size)).newBuilder().header("ETag", "\"sample\"").build()
+        }
+
+        assertEquals("HTTP/1.1 502 Bad Gateway", seek.status)
+        assertEquals(0, seek.body.size)
     }
 
     @Test

@@ -281,6 +281,10 @@ object PlayerHook {
         if (!io.github.jh_mmm.biliaccelerator.btr.BtrHttpSafety.isAllowedUpstreamUrl(targetUrl)) {
             return null
         }
+        if (!io.github.jh_mmm.biliaccelerator.btr.BtrHttpClient.canUseDirectRoute(targetUrl)) {
+            io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.record("BTR", "btr_skip reason=system_proxy")
+            return null
+        }
 
         // A direct UPOS stream is not worth a local loopback hop unless we can
         // build at least two trusted, same-region candidates. MCDN/relay
@@ -305,6 +309,10 @@ object PlayerHook {
             )
             return null
         }
+        if (!NetworkSecurityHook.permitsLoopback()) {
+            io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.record("BTR", "btr_skip reason=loopback_policy")
+            return null
+        }
 
         val isAudio = BiliAcceleratorCore.isAudioTrack(originalUrl) || BiliAcceleratorCore.isAudioTrack(targetUrl)
 
@@ -315,7 +323,7 @@ object PlayerHook {
             isEpisode = isEpisode,
             config = config,
             originalUrl = originalUrl
-        )
+        ) ?: return null
         if (builderInstance != null) {
             io.github.jh_mmm.biliaccelerator.btr.BtrSessionManager.bindBuilderSession(builderInstance, sessionId)
         }
