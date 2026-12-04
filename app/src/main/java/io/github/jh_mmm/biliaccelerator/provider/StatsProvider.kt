@@ -186,9 +186,9 @@ class StatsProvider : ContentProvider() {
                 emptyList()
             }
 
-            val strategy = sp.getString(KEY_MCDN_STRATEGY, "proxy-all")?.lowercase()
-                ?.takeIf { it in setOf("proxy-all", "proxy-v1", "replace") }
-                ?: "proxy-all"
+            val strategy = BiliAcceleratorCore.normalizeMcdnStrategy(
+                sp.getString(KEY_MCDN_STRATEGY, "proxy-all")
+            )
             val rawTarget = sp.getString(KEY_TARGET_HOST, BiliAcceleratorCore.defaultTargetHost())
                 ?: BiliAcceleratorCore.defaultTargetHost()
             val cleanTarget = BiliAcceleratorCore.cleanHost(rawTarget).substringBefore(':').lowercase()
@@ -234,6 +234,7 @@ class StatsProvider : ContentProvider() {
             val proxyHost = BiliAcceleratorCore.resolveProxyHost(requestedConfig)
             val config = requestedConfig.copy(
                 proxyHost = proxyHost,
+                mcdnStrategy = BiliAcceleratorCore.normalizeMcdnStrategy(requestedConfig.mcdnStrategy),
                 customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(requestedConfig.customCdnPool, proxyHost)
             )
             sp.edit()

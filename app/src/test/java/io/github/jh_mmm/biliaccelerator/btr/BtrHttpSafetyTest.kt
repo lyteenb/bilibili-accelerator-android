@@ -1,6 +1,7 @@
 package io.github.jh_mmm.biliaccelerator.btr
 
 import io.github.jh_mmm.biliaccelerator.provider.RewriteResultDto
+import okhttp3.Protocol
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -152,5 +153,41 @@ class BtrHttpSafetyTest {
         assertEquals(64, result.btrConcurrency)
         assertEquals(0, result.btrCdnCount)
         assertEquals(600_000L, result.btrAvgLatencyMs)
+    }
+
+    @Test
+    fun testUsableClientUserAgentFiltersDefaultLibraryAgents() {
+        val rejected = listOf(
+            null,
+            "",
+            "   ",
+            "Dalvik/2.1.0 (Linux; U; Android 14)",
+            "Java/17.0.21",
+            "Lavf/58.76.100",
+            "libavformat/59.0",
+            "stagefright/1.2 (Linux;Android 14)",
+            "Mozilla/5.0 stagefright/1.2",
+            "ijkplayer",
+            "okhttp/4.12.0",
+            "Apache-HttpClient/UNAVAILABLE",
+            "BiliDroid/8.0.0\r\nInjected: 1"
+        )
+        for (ua in rejected) {
+            assertFalse("Should reject UA: $ua", BtrLocalProxyServer.isUsableClientUserAgent(ua))
+        }
+
+        assertTrue(BtrLocalProxyServer.isUsableClientUserAgent("Mozilla/5.0 BiliDroid/8.0.0 (bbcallen@gmail.com)"))
+        assertTrue(BtrLocalProxyServer.isUsableClientUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) BiliApp/7800300"))
+    }
+
+    @Test
+    fun testBtrHttpClientForcesHttp11AcrossAllClients() {
+        val expected = listOf(Protocol.HTTP_1_1)
+        assertEquals(expected, BtrHttpClient.client.protocols)
+        assertEquals(expected, BtrHttpClient.audioStreamClient.protocols)
+        assertEquals(expected, BtrHttpClient.audioClient.protocols)
+        assertEquals(expected, BtrHttpClient.probeClient.protocols)
+        assertEquals(expected, BtrHttpClient.fallbackClient.protocols)
+        assertFalse(BtrHttpClient.client.followRedirects)
     }
 }

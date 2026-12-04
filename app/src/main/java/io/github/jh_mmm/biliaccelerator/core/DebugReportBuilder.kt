@@ -200,7 +200,7 @@ object DebugReportBuilder {
         sb.appendLine("proxyHost=${config.proxyHost}")
         sb.appendLine("blockPcdn=${config.blockPcdn}")
         sb.appendLine("proxyMcdn=${config.proxyMcdn}")
-        sb.appendLine("mcdnStrategy=${config.mcdnStrategy}")
+        sb.appendLine("mcdnStrategy=${BiliAcceleratorCore.normalizeMcdnStrategy(config.mcdnStrategy)}")
         sb.appendLine("forceUpos=${config.forceUpos}")
         sb.appendLine("rewriteAkamai=${config.rewriteAkamai}")
         sb.appendLine("portHeuristic=${config.portHeuristic}")

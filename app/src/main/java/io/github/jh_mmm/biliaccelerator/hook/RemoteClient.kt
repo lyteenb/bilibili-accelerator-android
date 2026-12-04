@@ -133,9 +133,13 @@ object RemoteClient {
                 if (saved != null) {
                     synchronized(configRefresh) {
                         if (!hasResolvedConfig) {
-                            cachedConfig = saved.copy(enableDebugLogging = false, customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(
-                                saved.customCdnPool, BiliAcceleratorCore.resolveProxyHost(saved)
-                            ))
+                            cachedConfig = saved.copy(
+                                enableDebugLogging = false,
+                                mcdnStrategy = BiliAcceleratorCore.normalizeMcdnStrategy(saved.mcdnStrategy),
+                                customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(
+                                    saved.customCdnPool, BiliAcceleratorCore.resolveProxyHost(saved)
+                                )
+                            )
                             hasResolvedConfig = true
                             scheduleConfigExpiry(context, TimeUnit.MILLISECONDS.toNanos(grace - age))
                             Log.i(TAG, "Loaded cached config from local target app storage: targetHost=${saved.targetHost}")
@@ -253,7 +257,9 @@ object RemoteClient {
                     .edit().putString(KEY_LEGACY_REPORT_KEY, key).apply()
             }
             if (!json.isNullOrEmpty()) {
-                gson.fromJson(json, AcceleratorConfig::class.java)
+                gson.fromJson(json, AcceleratorConfig::class.java)?.let { loaded ->
+                    loaded.copy(mcdnStrategy = BiliAcceleratorCore.normalizeMcdnStrategy(loaded.mcdnStrategy))
+                }
             } else null
         } catch (t: Throwable) {
             Log.d(TAG, "Direct config fetch failed: ${t.message}")

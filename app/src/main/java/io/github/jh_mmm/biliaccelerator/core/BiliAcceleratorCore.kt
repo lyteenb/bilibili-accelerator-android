@@ -31,7 +31,7 @@ data class AcceleratorConfig(
     val proxyHost: String = "proxy-tf-all-ws.bilivideo.com",
     val blockPcdn: Boolean = true,
     val proxyMcdn: Boolean = true,
-    val mcdnStrategy: String = "proxy-all", // proxy-all | proxy-v1 | replace
+    val mcdnStrategy: String = "proxy-all", // proxy-all | proxy-v1
     val forceUpos: Boolean = false,
     val rewriteAkamai: Boolean = false,
     val portHeuristic: Boolean = true,
@@ -583,12 +583,17 @@ object BiliAcceleratorCore {
         return false
     }
 
+    fun normalizeMcdnStrategy(raw: String?): String {
+        return when (raw?.trim()?.lowercase()) {
+            "proxy-v1" -> "proxy-v1"
+            else -> "proxy-all"
+        }
+    }
+
     fun shouldProxyMcdn(isMcdn: Boolean, path: String, config: AcceleratorConfig): Boolean {
         if (!isMcdn || !config.proxyMcdn) return false
-        return when (config.mcdnStrategy.lowercase()) {
-            "proxy-all" -> true
-            "proxy-v1" -> path.startsWith("/v1/resource/")
-            "replace" -> false
+        return when (normalizeMcdnStrategy(config.mcdnStrategy)) {
+            "proxy-v1" -> path.startsWith("/v1/resource/", ignoreCase = true)
             else -> true
         }
     }
@@ -653,8 +658,7 @@ object BiliAcceleratorCore {
         if (!config.proxyMcdn || hasDrmSignal(url)) return false
         val parsed = parseUri(url) ?: return false
         val isMcdn = isMcdnHost(parsed.host) || parsed.queryParam("os").equals("mcdn", ignoreCase = true)
-        return isMcdn && (shouldProxyMcdn(true, parsed.path, config) ||
-            (config.mcdnStrategy.equals("replace", ignoreCase = true) && parsed.path.startsWith("/v1/resource/")))
+        return isMcdn && shouldProxyMcdn(true, parsed.path, config)
     }
 
     fun safeDirectFallbackUrl(rawUrl: String): String? {
@@ -766,8 +770,9 @@ object BiliAcceleratorCore {
             }
         }
 
-        // 2. MCDN 节点处理：支持 proxy-all / proxy-v1 / replace 多档策略颗粒度
+        // 2. MCDN 节点处理：支持 proxy-all / proxy-v1 策略（旧值 replace 自动归一化为 proxy-all）
         if (isMcdn && config.proxyMcdn) {
+            val strategy = normalizeMcdnStrategy(config.mcdnStrategy)
             val shouldProxy = shouldProxyMcdn(isMcdn, parsed.path, config)
             if (shouldProxy) {
                 val rewritten = parsed.proxyWrap(cleanProxyHost)
@@ -786,9 +791,8 @@ object BiliAcceleratorCore {
                 } else {
                     return noChange(original, "ok", isMcdn = true, segmentKey = segKey)
                 }
-            } else if (config.mcdnStrategy.equals("replace", ignoreCase = true) ||
-                config.forceUpos ||
-                (config.mcdnStrategy.equals("proxy-v1", ignoreCase = true) && parsed.path.startsWith("/upgcxcode/"))
+            } else if (config.forceUpos ||
+                (strategy == "proxy-v1" && parsed.path.startsWith("/upgcxcode/"))
             ) {
                 // 关键防护（对齐 BTR Issue #47）：
                 // 若 MCDN 路径以 /v1/resource/ 开头，普通 UPOS 节点没有中继资源，直接换 Host 必报 HTTP 403！

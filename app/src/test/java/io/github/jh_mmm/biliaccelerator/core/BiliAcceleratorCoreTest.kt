@@ -445,17 +445,23 @@ class BiliAcceleratorCoreTest {
         assertTrue(resProxyV1.finalUrl.startsWith("https://proxy-tf-all-ws.bilivideo.com/?url="))
         assertEquals("mcdn-proxy", resProxyV1.reason)
 
-        // 3. replace 策略（直接替换为目标 UPOS 镜像）
+        // 3. 旧值 replace 自动归一化为 proxy-all，避免普通 MCDN 直换 UPOS 触发 403
+        assertEquals("proxy-all", BiliAcceleratorCore.normalizeMcdnStrategy("replace"))
+        assertEquals("proxy-all", BiliAcceleratorCore.normalizeMcdnStrategy("unknown"))
+        assertEquals("proxy-all", BiliAcceleratorCore.normalizeMcdnStrategy(null))
+        assertEquals("proxy-v1", BiliAcceleratorCore.normalizeMcdnStrategy(" PROXY-V1 "))
+
         val resReplace = BiliAcceleratorCore.rewriteUrl(mcdnUrl, defaultConfig.copy(mcdnStrategy = "replace", targetHost = "upos-sz-mirrorcos.bilivideo.com"))
         assertTrue(resReplace.changed)
-        assertEquals("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/54/12/34567.m4s?os=mcdn", resReplace.finalUrl)
-        assertEquals("mcdn-host", resReplace.reason)
+        assertTrue(resReplace.finalUrl.startsWith("https://proxy-tf-all-ws.bilivideo.com/?url="))
+        assertEquals("mcdn-proxy", resReplace.reason)
 
         val signedMcdn = "$mcdnUrl&deadline=1700000000"
-        val signedReplace = BiliAcceleratorCore.rewriteUrl(signedMcdn, defaultConfig.copy(mcdnStrategy = "replace"))
-        assertEquals(signedMcdn, signedReplace.finalUrl)
-        assertFalse(signedReplace.changed)
-        val wrappedSigned = BiliAcceleratorCore.rewriteUrl(signedMcdn, defaultConfig.copy(mcdnStrategy = "proxy-all"))
+        val signedProxyV1 = BiliAcceleratorCore.rewriteUrl(signedMcdn, proxyV1)
+        assertEquals(signedMcdn, signedProxyV1.finalUrl)
+        assertFalse(signedProxyV1.changed)
+        assertEquals("edge-bound-pass", signedProxyV1.reason)
+        val wrappedSigned = BiliAcceleratorCore.rewriteUrl(signedMcdn, defaultConfig.copy(mcdnStrategy = "replace"))
         assertEquals(signedMcdn, BiliAcceleratorCore.unwrapRelayUrl(wrappedSigned.finalUrl))
 
         // 4. proxyMcdn = false 关闭 MCDN 处理

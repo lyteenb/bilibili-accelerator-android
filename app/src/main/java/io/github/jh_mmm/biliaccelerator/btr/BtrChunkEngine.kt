@@ -376,8 +376,11 @@ object BtrChunkEngine {
         probeTimeoutMs: Long = PROBE_ROUTE_TIMEOUT_MS,
         callFactory: (OkHttpClient, Request) -> Call = OkHttpClient::newCall
     ) {
+        val effectiveUserAgent = userAgent?.trim()?.takeIf(BtrLocalProxyServer::isUsableClientUserAgent)?.take(1024)
+            ?: session.userAgent?.trim()?.takeIf(BtrLocalProxyServer::isUsableClientUserAgent)?.take(1024)
+            ?: DEFAULT_USER_AGENT
         val source = SourceRequest(
-            session, stream, userAgent ?: session.userAgent ?: DEFAULT_USER_AGENT,
+            session, stream, effectiveUserAgent,
             BtrHttpSafety.validatedPlayerReferer(referer), callFactory,
             BtrRequestTrace.start(session, head, range.isPartial), probeTimeoutMs
         )

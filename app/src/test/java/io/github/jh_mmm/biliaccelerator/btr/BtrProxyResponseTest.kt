@@ -1213,12 +1213,43 @@ class BtrProxyResponseTest {
         val status get() = headers.substringBefore("\r\n")
     }
 
+    @Test
+    fun unusablePlayerUserAgentFallsBackToSessionOrDefaultAgent() {
+        val media = session(primary.replace("test.m4s", "ua-filter.m4s"), maxNodes = 1)
+        media.userAgent = "Mozilla/5.0 BiliDroid/8.0.0 (bbcallen@gmail.com)"
+        val content = ByteArray(1024) { (it % 251).toByte() }
+        val seenAgents = mutableListOf<String?>()
+
+        run(media, range = "bytes=0-1023", userAgent = "Lavf/58.76.100") { req ->
+            seenAgents += req.header("User-Agent")
+            rangedResponse(req, content)
+        }
+        assertEquals(listOf("Mozilla/5.0 BiliDroid/8.0.0 (bbcallen@gmail.com)"), seenAgents)
+
+        media.userAgent = "Dalvik/2.1.0 (Linux; U; Android 14)"
+        seenAgents.clear()
+        run(media, range = "bytes=0-1023", userAgent = "stagefright/1.2") { req ->
+            seenAgents += req.header("User-Agent")
+            rangedResponse(req, content)
+        }
+        assertTrue(seenAgents.single()?.contains("BiliApp/") == true)
+
+        seenAgents.clear()
+        val customAgent = "Mozilla/5.0 BiliDroid/8.1.0 (custom)"
+        run(media, range = "bytes=0-1023", userAgent = customAgent) { req ->
+            seenAgents += req.header("User-Agent")
+            rangedResponse(req, content)
+        }
+        assertEquals(listOf(customAgent), seenAgents)
+    }
+
     private fun run(
         session: BtrMediaSession,
         range: String? = null,
         head: Boolean = false,
         referer: String? = null,
         probeTimeoutMs: Long = 7_000L,
+        userAgent: String? = null,
         createCall: ((Request) -> Call)? = null,
         responder: (Request) -> Response
     ): LocalResponse {
@@ -1226,7 +1257,7 @@ class BtrProxyResponseTest {
         BtrCallRegistry().open(session.sessionId).use { stream ->
             BtrChunkEngine.pipeStream(
                 session, if (head) BtrRangeRequest.Full else requireNotNull(BtrRangeRequest.parse(range)),
-                head, output, stream, 3, 128, false, false, 12345, null, referer, probeTimeoutMs
+                head, output, stream, 3, 128, false, false, 12345, userAgent, referer, probeTimeoutMs
             ) { _, request -> createCall?.invoke(request) ?: FakeCall(request, responder) }
         }
         val bytes = output.toByteArray()

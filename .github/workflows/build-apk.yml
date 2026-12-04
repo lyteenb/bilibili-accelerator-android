@@ -64,17 +64,33 @@ jobs:
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
-      - name: Run Lint & Unit Tests
+      - name: Run Unit Tests
         shell: bash
         run: |
+          set -o pipefail
           set +e
-          ./gradlew lintDebug testDebugUnitTest --stacktrace 2>&1 | tee build.log
+          ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee test.log
           status=$?
           set -e
           if (( status != 0 )); then
-            ERR=$(grep -E "(e: |error:|FAILURE:)" build.log | head -n 20 | tr '\n' ' ' || true)
-            echo "::error::Lint or unit tests failed (exit $status): $ERR"
-            tail -n 100 build.log
+            ERR=$(grep -E "(e: |error:|FAILURE:|FAILED)" test.log | head -n 20 | tr '\n' ' ' || true)
+            echo "::error::Unit tests failed (exit $status): $ERR"
+            tail -n 100 test.log
+            exit "$status"
+          fi
+
+      - name: Run Lint
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          ./gradlew lintDebug --stacktrace 2>&1 | tee lint.log
+          status=$?
+          set -e
+          if (( status != 0 )); then
+            ERR=$(grep -E "(e: |error:|FAILURE:|FAILED)" lint.log | head -n 20 | tr '\n' ' ' || true)
+            echo "::error::Lint failed (exit $status): $ERR"
+            tail -n 100 lint.log
             exit "$status"
           fi
 

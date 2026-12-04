@@ -6,6 +6,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -157,7 +158,7 @@ object BtrLocalProxyServer {
                 val stream = openStream(proxy, socket, sessionId) ?: return
                 stream.use {
                     downstream.attachStream(stream, progressTimeoutNanos)
-                    val userAgent = request.headers["user-agent"]?.takeIf(::isUpstreamHeader)?.take(1024)
+                    val userAgent = request.headers["user-agent"]?.trim()?.takeIf(::isUsableClientUserAgent)?.take(1024)
                     val referer = request.headers["referer"]
                     BtrChunkEngine.pipeStream(
                         session, range, head, output, stream,
@@ -175,6 +176,21 @@ object BtrLocalProxyServer {
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+    }
+
+    internal fun isUsableClientUserAgent(rawUa: String?): Boolean {
+        val ua = rawUa?.trim() ?: return false
+        if (!isUpstreamHeader(ua)) return false
+        val lower = ua.lowercase(Locale.ROOT)
+        return !lower.startsWith("dalvik/") &&
+            !lower.startsWith("java/") &&
+            !lower.startsWith("lavf/") &&
+            !lower.startsWith("libavformat") &&
+            !lower.startsWith("stagefright") &&
+            !lower.startsWith("ijkplayer") &&
+            !lower.startsWith("okhttp/") &&
+            !lower.startsWith("apache-httpclient") &&
+            !lower.contains("stagefright/")
     }
 
     private fun isUpstreamHeader(value: String): Boolean =

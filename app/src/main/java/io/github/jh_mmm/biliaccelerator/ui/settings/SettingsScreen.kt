@@ -357,11 +357,9 @@ fun SettingsScreen(
                                     "proxy-tf-all-hw.bilivideo.com" -> "华为云"
                                     else -> config.proxyHost.substringBefore('.').removePrefix("proxy-")
                                 }
-                                val currentMcdnStrategyLabel = when (config.mcdnStrategy.lowercase()) {
-                                    "proxy-all" -> "中继全部"
+                                val currentMcdnStrategyLabel = when (BiliAcceleratorCore.normalizeMcdnStrategy(config.mcdnStrategy)) {
                                     "proxy-v1" -> "仅中继资源"
-                                    "replace" -> "替换为UPOS"
-                                    else -> config.mcdnStrategy
+                                    else -> "中继全部"
                                 }
                                 val mcdnSummary = if (!config.proxyMcdn) {
                                     "已停用 MCDN 中继代理 (点击进入策略配置)"
@@ -576,11 +574,9 @@ fun SettingsScreen(
 
                                 PreferenceDivider()
 
-                                val currentMcdnStrategyLabel = when (config.mcdnStrategy.lowercase()) {
-                                    "proxy-all" -> "中继全部 (proxy-all)"
+                                val currentMcdnStrategyLabel = when (BiliAcceleratorCore.normalizeMcdnStrategy(config.mcdnStrategy)) {
                                     "proxy-v1" -> "仅中继资源 (/v1/resource/)"
-                                    "replace" -> "直接替换为 UPOS (replace)"
-                                    else -> config.mcdnStrategy
+                                    else -> "中继全部 (proxy-all)"
                                 }
 
                                 PreferenceDropdownItem(
@@ -1303,10 +1299,10 @@ private fun McdnStrategyDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val normalizedStrategy = BiliAcceleratorCore.normalizeMcdnStrategy(currentStrategy)
     val strategies = listOf(
         "proxy-all" to ("中继代理全部 (默认推荐)" to "通过云厂商官方 CDN 中继所有 MCDN 节点"),
-        "proxy-v1" to ("仅中继资源接口 (/v1/resource/)" to "仅对资源接口走中继代理，常规视频流直接转为主 UPOS 镜像"),
-        "replace" to ("直接替换为 UPOS 镜像" to "不经中继代理，全量重定向至首选 UPOS 镜像")
+        "proxy-v1" to ("仅中继资源接口 (/v1/resource/)" to "仅对资源接口走中继代理，常规视频流直接转为主 UPOS 镜像")
     )
 
     AlertDialog(
@@ -1321,7 +1317,7 @@ private fun McdnStrategyDialog(
             ) {
                 strategies.forEach { (key, info) ->
                     val (label, desc) = info
-                    val isSelected = key.equals(currentStrategy, ignoreCase = true)
+                    val isSelected = key == normalizedStrategy
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -43,7 +43,7 @@ internal object BtrHttpClient {
     private fun buildClient(maxIdle: Int, connectMs: Long, readMs: Long): OkHttpClient =
         OkHttpClient.Builder()
             .connectionPool(ConnectionPool(maxIdle, 5, TimeUnit.MINUTES))
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .protocols(listOf(Protocol.HTTP_1_1))
             .dns(SafeDns)
             .proxy(Proxy.NO_PROXY)
             .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
