@@ -16,6 +16,7 @@ import io.github.jh_mmm.biliaccelerator.BuildConfig
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
 import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
 import io.github.jh_mmm.biliaccelerator.core.IpcSecurity
+import io.github.jh_mmm.biliaccelerator.receiver.LegacyReportAuthentication
 import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.core.StatsManager
 import java.util.concurrent.atomic.AtomicBoolean
@@ -132,6 +133,7 @@ class StatsProvider : ContentProvider() {
         const val EXTRA_DEBUG_EVENTS = "extra_debug_events"
         const val EXTRA_DEBUG_RESULT = "extra_debug_result"
         const val EXTRA_HOOK_STATUS_JSON = "extra_hook_status_json"
+        const val EXTRA_LEGACY_REPORT_KEY = "extra_legacy_report_key"
         const val EXTRA_CLIENT_PACKAGE = "extra_client_package"
         const val EXTRA_CLIENT_VERSION = "extra_client_version"
         const val EXTRA_CLIENT_PROCESS = "extra_client_process"
@@ -277,7 +279,8 @@ class StatsProvider : ContentProvider() {
 
         // 最前置鉴权：未授权调用直接熔断，不执行任何反序列化与业务逻辑
         val uid = Binder.getCallingUid()
-        val callingPackage = IpcSecurity.resolveTrustedPackage(ctx, uid)
+        val claimedPackage = runCatching { getCallingPackage() }.getOrNull()
+        val callingPackage = IpcSecurity.resolveTrustedPackage(ctx, uid, claimedPackage)
         if (callingPackage == null) {
             val pkgs = ctx.packageManager.getPackagesForUid(uid).orEmpty()
             log("拒绝调用：method=$method uid=$uid pkgs=${pkgs.joinToString()}")
@@ -340,6 +343,11 @@ class StatsProvider : ContentProvider() {
                 StatsManager.recordHeartbeat(ctx)
                 val config = loadConfig(ctx)
                 response.putString(EXTRA_CONFIG_JSON, gson.toJson(config))
+                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    uid != android.os.Process.myUid()
+                ) {
+                    response.putString(EXTRA_LEGACY_REPORT_KEY, LegacyReportAuthentication.issueKey(ctx, uid, callingPackage))
+                }
             }
             METHOD_HANDSHAKE -> {
                 val clientVer = IpcSecurity.sanitizeSingleLine(extras?.getString(EXTRA_CLIENT_VERSION), 64)

@@ -1,12 +1,14 @@
 package io.github.jh_mmm.biliaccelerator.hook
 
 import android.app.PendingIntent
+import android.app.BroadcastOptions
 import android.content.Context
 import android.content.Intent
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.os.Bundle
+import android.os.Build
 import android.util.Log
 import com.google.gson.Gson
 import io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer
@@ -21,7 +23,9 @@ import io.github.jh_mmm.biliaccelerator.core.DebugSendOutcome
 import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.provider.StatsProvider
 import io.github.jh_mmm.biliaccelerator.receiver.StatsReceiver
+import io.github.jh_mmm.biliaccelerator.receiver.LegacyReportAuthentication
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -30,10 +34,16 @@ object RemoteClient {
     private const val TAG = "BiliAccelerator-Remote"
     private const val TARGET_PREFS_NAME = "bili_accelerator_target_cache"
     private const val KEY_CACHED_CONFIG = "cached_config_json"
+    private const val KEY_CONFIG_VERIFIED_AT = "config_verified_at"
+    private const val KEY_LEGACY_REPORT_KEY = "legacy_report_key"
 
     private val gson = Gson()
-    private val configExecutor = Executors.newSingleThreadExecutor { r ->
+    private val configExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "RemoteClient-ConfigWorker").apply { isDaemon = true }
+    }
+    // Expiration must still run if a Provider call is stuck on the config worker.
+    private val configExpiryExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "RemoteClient-ConfigExpiry").apply { isDaemon = true }
     }
     private val reportScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "RemoteClient-ReportWorker").apply { isDaemon = true }
@@ -42,14 +52,25 @@ object RemoteClient {
     // Fail closed until a real cached/provider configuration is available.
     // This prevents a temporarily unreachable Provider from silently turning
     // on host rewriting or BTR with hard-coded defaults.
+    private val disabledConfig = AcceleratorConfig(enabled = false)
     @Volatile
-    private var cachedConfig: AcceleratorConfig = AcceleratorConfig(enabled = false)
+    private var cachedConfig: AcceleratorConfig = disabledConfig
     @Volatile
     private var hasResolvedConfig = false
     private val configRefresh = ConfigRefreshState()
     private val configObserverRegistered = AtomicBoolean(false)
+    private val initialHandshakeScheduled = AtomicBoolean(false)
+    private val handshakeQueued = AtomicBoolean(false)
     private val configCacheNanos = TimeUnit.SECONDS.toNanos(30)
     private val configRetryNanos = TimeUnit.SECONDS.toNanos(5)
+    private val configGraceNanos = TimeUnit.MINUTES.toNanos(2)
+    private val debugLeaseNanos = TimeUnit.SECONDS.toNanos(40)
+    private var scheduledRefresh: ScheduledFuture<*>? = null
+    private var debugExpiry: ScheduledFuture<*>? = null
+    private var configExpiry: ScheduledFuture<*>? = null
+    private var loadedLocalConfig = false
+    @Volatile private var configValidUntil: Long? = null
+    @Volatile private var legacyReportKey: String? = null
 
     private val pendingBatch = ArrayDeque<RewriteResult>()
     private const val BATCH_MAX_SIZE = 50
@@ -78,15 +99,8 @@ object RemoteClient {
         appContext = app
         DebugEventBuffer.setForwarder(::queueDebugEvent)
 
-        registerConfigObserver(app)
-
-        // Load the last user-approved configuration first, then make one
-        // synchronous attempt to resolve the current module configuration.
-        // The provider path is local and already existed on the first fetch;
-        // keeping it synchronous avoids dropping the first playback request.
-        if (!hasResolvedConfig) loadConfigFromLocalCache(app)
-        sendHandshakeAsync(app)
-        requestConfig(app, synchronous = !hasResolvedConfig)
+        requestConfig(app)
+        if (initialHandshakeScheduled.compareAndSet(false, true)) sendHandshakeAsync(app)
     }
 
     fun getContext(): Context? {
@@ -108,17 +122,22 @@ object RemoteClient {
     private fun loadConfigFromLocalCache(context: Context) {
         try {
             val sp = context.getSharedPreferences(TARGET_PREFS_NAME, Context.MODE_PRIVATE)
+            legacyReportKey = sp.getString(KEY_LEGACY_REPORT_KEY, null)
             val json = sp.getString(KEY_CACHED_CONFIG, null)
+            val verifiedAt = sp.getLong(KEY_CONFIG_VERIFIED_AT, 0L)
+            val age = System.currentTimeMillis() - verifiedAt
+            val grace = TimeUnit.NANOSECONDS.toMillis(configGraceNanos)
+            if (verifiedAt == 0L || age !in 0 until grace) return
             if (!json.isNullOrEmpty()) {
                 val saved = gson.fromJson(json, AcceleratorConfig::class.java)
                 if (saved != null) {
                     synchronized(configRefresh) {
                         if (!hasResolvedConfig) {
-                            cachedConfig = saved.copy(customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(
+                            cachedConfig = saved.copy(enableDebugLogging = false, customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(
                                 saved.customCdnPool, BiliAcceleratorCore.resolveProxyHost(saved)
                             ))
                             hasResolvedConfig = true
-                            applyDebugLogging(saved.enableDebugLogging)
+                            scheduleConfigExpiry(context, TimeUnit.MILLISECONDS.toNanos(grace - age))
                             Log.i(TAG, "Loaded cached config from local target app storage: targetHost=${saved.targetHost}")
                         }
                     }
@@ -132,7 +151,10 @@ object RemoteClient {
     private fun saveConfigToLocalCache(context: Context, config: AcceleratorConfig) {
         try {
             val sp = context.getSharedPreferences(TARGET_PREFS_NAME, Context.MODE_PRIVATE)
-            sp.edit().putString(KEY_CACHED_CONFIG, gson.toJson(config)).apply()
+            sp.edit()
+                .putString(KEY_CACHED_CONFIG, gson.toJson(config))
+                .putLong(KEY_CONFIG_VERIFIED_AT, System.currentTimeMillis())
+                .apply()
         } catch (_: Throwable) {}
     }
 
@@ -140,20 +162,52 @@ object RemoteClient {
         get() = hasResolvedConfig
 
     fun fetchConfig(): AcceleratorConfig {
-        if (configRefresh.isFresh(System.nanoTime())) return cachedConfig
-        val context = getContext() ?: return cachedConfig
-        // getContext() can resolve the initial configuration itself.
         if (!configRefresh.isFresh(System.nanoTime())) {
-            requestConfig(context, synchronous = !hasResolvedConfig)
+            getContext()?.let(::requestConfig)
         }
-        return cachedConfig
+        return currentConfig()
+    }
+
+    private fun currentConfig(): AcceleratorConfig {
+        val snapshot = cachedConfig
+        return if (configValidUntil?.let { System.nanoTime() - it < 0L } == true) snapshot
+        else disabledConfig
     }
 
     private fun applyResolvedConfig(context: Context, config: AcceleratorConfig) {
         cachedConfig = config
         hasResolvedConfig = true
+        scheduleConfigExpiry(context, configGraceNanos)
+        debugExpiry?.cancel(false)
         applyDebugLogging(config.enableDebugLogging)
+        if (config.enableDebugLogging) {
+            val deadline = configValidUntil
+            debugExpiry = configExpiryExecutor.schedule({
+                synchronized(configRefresh) {
+                    if (configValidUntil == deadline) applyDebugLogging(false)
+                }
+            }, debugLeaseNanos, TimeUnit.NANOSECONDS)
+        }
         saveConfigToLocalCache(context, config)
+        updateProxyStatus(context, config)
+    }
+
+    private fun scheduleConfigExpiry(context: Context, delayNanos: Long) {
+        val deadline = System.nanoTime() + delayNanos
+        configValidUntil = deadline
+        configExpiry?.cancel(false)
+        configExpiry = configExpiryExecutor.schedule({
+            synchronized(configRefresh) {
+                if (configValidUntil == deadline) {
+                    cachedConfig = cachedConfig.copy(enabled = false, enableDebugLogging = false)
+                    applyDebugLogging(false)
+                    updateProxyStatus(context, cachedConfig)
+                }
+            }
+        }, delayNanos, TimeUnit.NANOSECONDS)
+    }
+
+    private fun updateProxyStatus(context: Context, config: AcceleratorConfig) {
         val process = resolveProcessName(context) ?: context.packageName
         val status = if (config.enabled && config.enableBtr) {
             val port = ensureBtrProxyPort(updateOptions = true)
@@ -162,12 +216,16 @@ object RemoteClient {
             BtrLocalProxyServer.stop()
             "disabled"
         }
-        HookStatusTracker.recordStatus("btr_proxy_$process", status)
+        val key = "btr_proxy_$process"
+        if (HookStatusTracker.getSnapshot()[key] != status) {
+            HookStatusTracker.recordStatus(key, status)
+            if (initialHandshakeScheduled.get()) sendHandshakeAsync(context)
+        }
     }
 
     // Configuration publication and proxy starts share the same lock.
     internal fun ensureBtrProxyPort(updateOptions: Boolean = false): Int = synchronized(configRefresh) {
-        val current = cachedConfig
+        val current = currentConfig()
         if (!current.enabled || !current.enableBtr) return@synchronized 0
         if (updateOptions || !BtrLocalProxyServer.isStarted) {
             BtrLocalProxyServer.start(
@@ -189,6 +247,11 @@ object RemoteClient {
                 null
             )
             val json = response?.getString(StatsProvider.EXTRA_CONFIG_JSON)
+            response?.getString(StatsProvider.EXTRA_LEGACY_REPORT_KEY)?.takeIf { it != legacyReportKey }?.let { key ->
+                legacyReportKey = key
+                context.getSharedPreferences(TARGET_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_LEGACY_REPORT_KEY, key).apply()
+            }
             if (!json.isNullOrEmpty()) {
                 gson.fromJson(json, AcceleratorConfig::class.java)
             } else null
@@ -214,40 +277,57 @@ object RemoteClient {
         }
     }
 
-    private fun requestConfig(context: Context, synchronous: Boolean = false) {
-        val revision = configRefresh.begin() ?: return
-        if (synchronous) {
-            readConfig(context, revision, retryInBackground = true)
-        } else {
-            configExecutor.execute { readConfig(context, revision, retryInBackground = false) }
+    private fun requestConfig(context: Context) {
+        synchronized(configRefresh) {
+            if (configRefresh.isFresh(System.nanoTime())) return
+            val revision = configRefresh.begin() ?: return
+            scheduledRefresh?.cancel(false)
+            configExecutor.execute {
+                registerConfigObserver(context)
+                if (!loadedLocalConfig) {
+                    loadedLocalConfig = true
+                    loadConfigFromLocalCache(context)
+                }
+                readConfig(context, revision)
+            }
         }
     }
 
-    private fun readConfig(context: Context, revision: Long, retryInBackground: Boolean) {
-        var failed = false
+    private fun readConfig(context: Context, revision: Long) {
+        var retryAfter = configRetryNanos
         try {
             val config = fetchConfigDirect(context)
-            if (config == null) {
-                failed = true
-            } else {
+            if (config != null) {
                 configRefresh.publish(revision, System.nanoTime() + configCacheNanos) {
                     applyResolvedConfig(context, config)
                 }
+                retryAfter = configCacheNanos
             }
         } catch (t: Throwable) {
-            failed = true
             Log.d(TAG, "Config refresh failed: ${t.message}")
         } finally {
-            if (failed && !retryInBackground) {
-                configRefresh.publish(revision, System.nanoTime() + configRetryNanos) {}
+            synchronized(configRefresh) {
+                if (retryAfter == configRetryNanos) {
+                    configRefresh.publish(revision, System.nanoTime() + retryAfter) {
+                        applyDebugLogging(false)
+                    }
+                }
+                if (configRefresh.finish(revision)) {
+                    requestConfig(context)
+                } else {
+                    // The cache timestamp is sampled slightly later than the successful read.
+                    scheduledRefresh = configExecutor.schedule({
+                        requestConfig(context)
+                    }, retryAfter + TimeUnit.MILLISECONDS.toNanos(10), TimeUnit.NANOSECONDS)
+                }
             }
-            val invalidated = configRefresh.finish(revision)
-            if (invalidated || (failed && retryInBackground)) requestConfig(context)
         }
     }
 
     fun sendHandshakeAsync(context: Context) {
+        if (!handshakeQueued.compareAndSet(false, true)) return
         configExecutor.execute {
+            handshakeQueued.set(false)
             sendHandshakeDirect(context)
         }
     }
@@ -316,8 +396,9 @@ object RemoteClient {
                     putExtra(StatsReceiver.EXTRA_HOOK_STATUS_JSON, hookSnapshotJson)
                     putExtra(StatsReceiver.EXTRA_AUTH_TOKEN, authToken)
                 }
-                context.sendBroadcast(intent)
-                Log.i(TAG, "Successfully sent handshake to module via broadcast fallback from $pkgName ($procName, v$verName)")
+                if (sendReportBroadcast(context, intent)) {
+                    Log.i(TAG, "Successfully sent handshake to module via broadcast fallback from $pkgName ($procName, v$verName)")
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "sendHandshakeDirect via broadcast failed: ${t.message}")
             }
@@ -330,6 +411,18 @@ object RemoteClient {
         Intent().setPackage(context.packageName),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
+
+    private fun sendReportBroadcast(context: Context, intent: Intent): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val options = BroadcastOptions.makeBasic().apply { setShareIdentityEnabled(true) }.toBundle()
+            context.sendOrderedBroadcast(intent, null, options, null, null, 0, null, null)
+        } else {
+            val key = legacyReportKey ?: return false
+            LegacyReportAuthentication.sign(intent, key, context.packageName)
+            context.sendBroadcast(intent)
+        }
+        return true
+    }
 
     private fun applyDebugLogging(enabled: Boolean) {
         DebugEventBuffer.setEnabled(enabled)
@@ -392,8 +485,8 @@ object RemoteClient {
                 putExtra(StatsProvider.EXTRA_CLIENT_PROCESS, process)
                 putExtra(StatsReceiver.EXTRA_AUTH_TOKEN, broadcastAuthToken(context))
             }
-            context.sendBroadcast(intent)
-            DebugSendOutcome.BROADCAST_SUBMITTED
+            if (sendReportBroadcast(context, intent)) DebugSendOutcome.BROADCAST_SUBMITTED
+            else DebugSendOutcome.REJECTED
         }.getOrDefault(DebugSendOutcome.FAILED)
     }
 
@@ -506,8 +599,9 @@ object RemoteClient {
                 putExtra(StatsReceiver.EXTRA_CLIENT_PACKAGE, context.packageName)
                 putExtra(StatsReceiver.EXTRA_CLIENT_PROCESS, procName)
             }
-            context.sendBroadcast(intent)
-            Log.i(TAG, "[Broadcast] 备用通道批量发送成功 (${batch.size} 条重定向)")
+            if (sendReportBroadcast(context, intent)) {
+                Log.i(TAG, "[Broadcast] 备用通道批量发送成功 (${batch.size} 条重定向)")
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "[Broadcast] 发送异常: $t")
         }

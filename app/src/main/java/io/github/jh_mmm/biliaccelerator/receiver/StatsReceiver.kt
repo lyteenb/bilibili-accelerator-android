@@ -40,9 +40,9 @@ class StatsReceiver : BroadcastReceiver() {
         if (context == null || intent == null) return
         val action = intent.action
         if (action != ACTION_RECORD_REWRITE && action != ACTION_HANDSHAKE && action != ACTION_RECORD_DEBUG_EVENTS) return
+        if (!IpcSecurity.isDirectedToPackage(intent, context)) return
 
-        // AMS 会为 PendingIntent 填充 creatorUid/creatorPackage。Uid is the
-        // primary identity; creatorPackage can be null in clones/work profiles.
+        // Android 14 shares the actual sender; older releases also need a payload MAC.
         val authToken: PendingIntent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { intent.getParcelableExtra(EXTRA_AUTH_TOKEN, PendingIntent::class.java) }.getOrNull()
         } else {
@@ -51,14 +51,17 @@ class StatsReceiver : BroadcastReceiver() {
         }
         val creatorUid = runCatching { authToken?.creatorUid }.getOrNull()
         val creatorPackage = runCatching { authToken?.creatorPackage }.getOrNull()
-        val trustedCreator = if (
-            creatorPackage != null && IpcSecurity.isTrustedPackage(context, creatorPackage)
-        ) {
-            creatorPackage
+        val trustedCreator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val sender = sentFromUid
+            if (sender < 0 || (creatorUid != null && sender != creatorUid)) null
+            else IpcSecurity.resolveTrustedPackage(context, sender, sentFromPackage ?: creatorPackage)
         } else {
-            creatorUid?.let { IpcSecurity.resolveTrustedPackage(context, it) }
+            creatorUid?.let { uid ->
+                IpcSecurity.resolveTrustedPackage(context, uid, creatorPackage, allowEnrollment = false)
+                    ?.takeIf { LegacyReportAuthentication.verify(context, intent, uid, it) }
+            }
         }
-        if (!IpcSecurity.isDirectedToPackage(intent, context) || trustedCreator == null) {
+        if (trustedCreator == null) {
             Log.w(TAG, "拒绝未鉴权广播：creatorPackage=$creatorPackage, creatorUid=$creatorUid")
             return
         }

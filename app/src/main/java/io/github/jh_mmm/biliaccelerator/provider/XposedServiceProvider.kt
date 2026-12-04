@@ -92,7 +92,11 @@ class XposedServiceProvider : ContentProvider() {
             }
             if (context != null) {
                 val packages = runCatching { context.packageManager?.getPackagesForUid(uid) }.getOrNull()
-                if (packages != null && packages.any { it in TRUSTED_PACKAGES }) {
+                if (packages != null && packages.any {
+                        it in TRUSTED_PACKAGES &&
+                            io.github.jh_mmm.biliaccelerator.core.IpcSecurity.matchesInstalledSigner(context, uid, it)
+                    }
+                ) {
                     return true
                 }
             }

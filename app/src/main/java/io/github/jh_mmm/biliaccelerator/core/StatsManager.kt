@@ -388,9 +388,12 @@ object StatsManager {
                 "target=${result.targetHost} pcdn=${result.isPcdn} mcdn=${result.isMcdn} btr=${result.isBtr}"
         }
 
+        val btrBackoff = result.isBtr && result.reason.startsWith("BTR节点熔断:")
         if (result.changed) {
-            totalRewrites.incrementAndGet()
-            lastRewriteTimestamp.set(now)
+            if (!btrBackoff) {
+                totalRewrites.incrementAndGet()
+                lastRewriteTimestamp.set(now)
+            }
             val rawOriginalHost = IpcSecurity.sanitizeSingleLine(result.originalHost, 128) ?: ""
             val rawTargetHost = IpcSecurity.sanitizeSingleLine(result.targetHost, 128) ?: ""
             val rawReason = IpcSecurity.sanitizeSingleLine(result.reason, 128) ?: "unknown"
@@ -414,7 +417,7 @@ object StatsManager {
             if (result.isBtr) {
                 addSaturated(btrTotalChunks, safeBtrChunks.toLong())
                 addSaturated(btrTotalBytes, safeBtrBytes)
-                if (result.reason.contains("熔断") || result.reason.contains("failover")) {
+                if (btrBackoff) {
                     btrFailoverCount.incrementAndGet()
                 }
             }
