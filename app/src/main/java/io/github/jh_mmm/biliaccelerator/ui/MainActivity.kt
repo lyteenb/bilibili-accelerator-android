@@ -32,7 +32,10 @@ import io.github.jh_mmm.biliaccelerator.provider.XposedServiceProvider
 import io.github.jh_mmm.biliaccelerator.ui.navigation.AcceleratorApp
 import io.github.jh_mmm.biliaccelerator.ui.theme.AcceleratorTheme
 import io.github.jh_mmm.biliaccelerator.ui.theme.UiPreferencesStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,27 +60,29 @@ class MainActivity : ComponentActivity() {
         val reportFile = pendingDebugReportFilePath?.let(::File)
         pendingDebugReportFileName = null
         pendingDebugReportFilePath = null
-        debugReportExportInProgress = false
-        if (uri == null || reportFile == null) {
-            reportFile?.let(DebugReportExporter::deleteCacheFile)
+        if (reportFile == null) {
+            debugReportExportInProgress = false
             return@registerForActivityResult
         }
-        runCatching {
-            DebugReportExporter.copyCacheFileToUri(this@MainActivity, uri, reportFile)
-        }.onSuccess {
-            DebugReportExporter.deleteCacheFile(reportFile)
-            Toast.makeText(
-                this@MainActivity,
-                getString(R.string.toast_debug_report_saved, fileName ?: "Download"),
-                Toast.LENGTH_LONG
-            ).show()
-        }.onFailure { error ->
-            DebugReportExporter.deleteCacheFile(reportFile)
-            Toast.makeText(
-                this@MainActivity,
-                getString(R.string.toast_debug_report_failed, error.message ?: "unknown"),
-                Toast.LENGTH_LONG
-            ).show()
+        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (uri == null) return@launch
+                withContext(Dispatchers.IO) {
+                    DebugReportExporter.copyCacheFileToUri(this@MainActivity, uri, reportFile)
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.toast_debug_report_saved, fileName ?: "Download"),
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                showDebugReportFailure(error)
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) { DebugReportExporter.deleteCacheFile(reportFile) }
+                debugReportExportInProgress = false
+            }
         }
     }
 
@@ -320,64 +325,67 @@ class MainActivity : ComponentActivity() {
             return
         }
         debugReportExportInProgress = true
-        lifecycleScope.launch {
+        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val fileName = DebugReportExporter.createFileName()
             DebugEventBuffer.record("EXPORT", "detailed debug report generation started name=$fileName")
-            val cacheFileResult = withContext(Dispatchers.IO) {
-                runCatching {
+            var ownedCache: File? = null
+            var pickerStarted = false
+            try {
+                val cacheFile = withContext(Dispatchers.IO) {
                     val report = buildDetailedDebugReport(versionName, versionCode)
                     val file = DebugReportExporter.writeCacheFile(this@MainActivity, fileName, report)
+                    ownedCache = file
                     DebugEventBuffer.record(
                         "EXPORT",
                         "detailed debug report ready name=$fileName bytes=${file.length()}"
                     )
                     file
                 }
-            }
-            val cacheFile = cacheFileResult.getOrElse { error ->
-                debugReportExportInProgress = false
-                Toast.makeText(
-                    this@MainActivity,
-                    getString(R.string.toast_debug_report_failed, error.message ?: "unknown"),
-                    Toast.LENGTH_LONG
-                ).show()
-                return@launch
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val directResult = withContext(Dispatchers.IO) {
-                    runCatching {
-                        DebugReportExporter.saveFileToDownloads(this@MainActivity, fileName, cacheFile)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val saved = try {
+                        withContext(Dispatchers.IO) {
+                            DebugReportExporter.saveFileToDownloads(this@MainActivity, fileName, cacheFile)
+                        }
+                        true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (saved) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_debug_report_saved, "Download/$fileName"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@launch
                     }
                 }
-                if (directResult.isSuccess) {
-                    withContext(Dispatchers.IO) { DebugReportExporter.deleteCacheFile(cacheFile) }
+                pendingDebugReportFileName = fileName
+                pendingDebugReportFilePath = cacheFile.absolutePath
+                createDebugReportLauncher.launch(fileName)
+                pickerStarted = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                showDebugReportFailure(error)
+            } finally {
+                if (!pickerStarted) {
+                    pendingDebugReportFileName = null
+                    pendingDebugReportFilePath = null
+                    ownedCache?.let { file ->
+                        withContext(NonCancellable + Dispatchers.IO) { DebugReportExporter.deleteCacheFile(file) }
+                    }
                     debugReportExportInProgress = false
-                    Toast.makeText(
-                        this@MainActivity,
-                        getString(R.string.toast_debug_report_saved, "Download/$fileName"),
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
                 }
             }
-
-            pendingDebugReportFileName = fileName
-            pendingDebugReportFilePath = cacheFile.absolutePath
-            runCatching {
-                createDebugReportLauncher.launch(fileName)
-            }.onFailure { error ->
-                pendingDebugReportFileName = null
-                pendingDebugReportFilePath = null
-                debugReportExportInProgress = false
-                DebugReportExporter.deleteCacheFile(cacheFile)
-                Toast.makeText(
-                    this@MainActivity,
-                    getString(R.string.toast_debug_report_failed, error.message ?: "unknown"),
-                    Toast.LENGTH_LONG
-                ).show()
-            }
         }
+    }
+
+    private fun showDebugReportFailure(error: Exception) {
+        Toast.makeText(
+            this, getString(R.string.toast_debug_report_failed, error.message ?: "unknown"), Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun buildDetailedDebugReport(versionName: String, versionCode: Long): String {

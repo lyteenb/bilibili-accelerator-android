@@ -78,10 +78,11 @@ object PlayerHook {
                 null
             } ?: continue
 
-            hookSegmentBuilder(module, builderClass)
+            val installed = hookSegmentBuilder(module, builderClass)
+            if (installed == 0) continue
             hooked = true
-            HookStatusTracker.recordStatus("player_segment", className)
-            Log.i(TAG, "Successfully hooked player segment builder: $className")
+            HookStatusTracker.recordStatus("player_segment", "$className ($installed)")
+            Log.i(TAG, "Installed $installed player segment hooks on $className")
         }
 
         // Fallback: Hook IjkMediaPlayer directly if segment builder is missing or bypassed
@@ -92,12 +93,13 @@ object PlayerHook {
 
         if (hooked) {
             isHooked = true
-        } else {
-            Log.i(TAG, "Standard IjkMediaAsset builder not found, relying on player fallback hooks")
+        } else if (!isHooked) {
+            Log.w(TAG, "No player hook could be installed")
         }
     }
 
-    private fun hookSegmentBuilder(module: XposedModule, clazz: Class<*>) {
+    private fun hookSegmentBuilder(module: XposedModule, clazz: Class<*>): Int {
+        var installed = 0
         // 1. Hook all constructors (distinct 防止 public 构造器重复注入)
         val constructors = (clazz.declaredConstructors + clazz.constructors).distinct()
         for (constructor in constructors) {
@@ -112,7 +114,9 @@ object PlayerHook {
                 }
             } catch (t: Throwable) {
                 Log.d(TAG, "Could not hook constructor: ${t.message}")
+                continue
             }
+            installed++
         }
 
         // 2. Hook setter methods: setUrl, setBaseUrl, setResolveUrl
@@ -129,7 +133,10 @@ object PlayerHook {
                             chain.proceed()
                         }
                     }
-                } catch (_: Throwable) {}
+                } catch (_: Throwable) {
+                    continue
+                }
+                installed++
             }
         }
 
@@ -227,8 +234,11 @@ object PlayerHook {
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to hook ${method.name}: ${t.message}")
+                continue
             }
+            installed++
         }
+        return installed
     }
 
     fun filterAndFillBackupUrls(

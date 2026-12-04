@@ -8,11 +8,9 @@ import android.os.Build
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
-import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
 import io.github.jh_mmm.biliaccelerator.core.IpcSecurity
-import io.github.jh_mmm.biliaccelerator.core.RewriteResult
 import io.github.jh_mmm.biliaccelerator.core.StatsManager
-import io.github.jh_mmm.biliaccelerator.provider.RewriteResultDto
+import io.github.jh_mmm.biliaccelerator.provider.RewriteReportPayload
 import io.github.jh_mmm.biliaccelerator.provider.StatsProvider
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -34,70 +32,8 @@ class StatsReceiver : BroadcastReceiver() {
         private val gson = Gson()
         private val debugSettingInitialized = AtomicBoolean(false)
 
-        private val VALID_REASONS = setOf(
-            "szbdyd-source",
-            "mountaintoys-source",
-            "mcdn-proxy",
-            "pcdn-host",
-            "mcdn-host",
-            "force-upos",
-            "ok",
-            "already-proxied",
-            "live-skip",
-            "live-szbdyd-source",
-            "live-mountaintoys-source",
-            "live-pcdn-filter",
-            "live-pcdn-detected",
-            "live-ok",
-            BiliAcceleratorCore.SAFE_FALLBACK_REASON,
-            "akamai-pass",
-            "akamai-redirect"
-        )
-
-        internal fun isPayloadLegitimate(batchJson: String?, singleJson: String?): Boolean {
-            if (!IpcSecurity.isJsonSizeAllowed(batchJson) || !IpcSecurity.isJsonSizeAllowed(singleJson)) {
-                return false
-            }
-            if (!batchJson.isNullOrEmpty()) {
-                return try {
-                    val listType = object : TypeToken<List<RewriteResultDto>>() {}.type
-                    val results: List<RewriteResultDto> = gson.fromJson(batchJson, listType) ?: return false
-                    if (results.isEmpty() || results.size > 200) return false
-                    results.all { isValidResultItem(it.toDomain()) }
-                } catch (_: Throwable) {
-                    false
-                }
-            }
-            if (!singleJson.isNullOrEmpty()) {
-                return try {
-                    val result: RewriteResultDto = gson.fromJson(singleJson, RewriteResultDto::class.java) ?: return false
-                    isValidResultItem(result.toDomain())
-                } catch (_: Throwable) {
-                    false
-                }
-            }
-            return false
-        }
-
-        private fun isValidResultItem(item: RewriteResult): Boolean {
-            val orig = item.originalHost.trim()
-            val tgt = item.targetHost.trim()
-            val reason = item.reason.trim()
-            val isKnownReason = reason in VALID_REASONS ||
-                    reason.startsWith("BTR") ||
-                    reason.startsWith("live-") ||
-                    reason.startsWith("akamai-")
-            if (orig.isBlank() || tgt.isBlank() || !isKnownReason) {
-                return false
-            }
-            if (item.isBtr || tgt.startsWith("127.0.0.1") || tgt.contains("BTR") || tgt.contains("镜像")) {
-                return true
-            }
-            return BiliAcceleratorCore.isBiliFamilyHost(orig) ||
-                    BiliAcceleratorCore.isBiliFamilyHost(tgt) ||
-                    BiliAcceleratorCore.CANDIDATE_POOL.contains(tgt) ||
-                    BiliAcceleratorCore.isIpAddress(orig)
-        }
+        internal fun isPayloadLegitimate(batchJson: String?, singleJson: String?): Boolean =
+            RewriteReportPayload.decode(batchJson, singleJson).isNotEmpty()
     }
 
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -179,44 +115,19 @@ class StatsReceiver : BroadcastReceiver() {
             return
         }
 
-        // 4. 处理重定向统计广播 (ACTION_RECORD_REWRITE)
-        val batchJson = intent.getStringExtra(EXTRA_REWRITE_BATCH_JSON)
-        val singleJson = intent.getStringExtra(EXTRA_REWRITE_RESULT)
-        if (!isPayloadLegitimate(batchJson, singleJson)) {
-            Log.w(TAG, "拒绝非法或被截断的统计广播")
+        val results = RewriteReportPayload.decode(
+            intent.getStringExtra(EXTRA_REWRITE_BATCH_JSON),
+            intent.getStringExtra(EXTRA_REWRITE_RESULT)
+        )
+        if (results.isEmpty()) {
+            Log.w(TAG, "拒绝无有效条目的统计广播")
             return
         }
 
         val reportProc = IpcSecurity.sanitizeSingleLine(intent.getStringExtra(EXTRA_CLIENT_PROCESS), 128)
-
-        // 优先处理批量上报
-        if (!batchJson.isNullOrEmpty()) {
-            try {
-                val listType = object : TypeToken<List<RewriteResultDto>>() {}.type
-                val dtos: List<RewriteResultDto> = gson.fromJson(batchJson, listType)
-                val results = dtos.take(200).map { it.toDomain() }
-                StatsManager.recordRequests(results, context)
-                StatsManager.recordHeartbeat(context)
-                StatsManager.recordHandshake(pkg = trustedCreator, version = null, process = reportProc, context = context)
-                Log.i(TAG, "通过 Broadcast 成功记录批量重定向 (${results.size} 条)")
-                return
-            } catch (e: Exception) {
-                Log.e(TAG, "Broadcast 批量记录解析失败: $e")
-            }
-        }
-
-        // 单条记录兜底兼容
-        if (!singleJson.isNullOrEmpty()) {
-            try {
-                val dto = gson.fromJson(singleJson, RewriteResultDto::class.java)
-                val result = dto.toDomain()
-                StatsManager.recordRequests(listOf(result), context)
-                StatsManager.recordHeartbeat(context)
-                StatsManager.recordHandshake(pkg = trustedCreator, version = null, process = reportProc, context = context)
-                Log.i(TAG, "通过 Broadcast 成功记录单条重定向: ${result.originalHost} -> ${result.targetHost}")
-            } catch (e: Exception) {
-                Log.e(TAG, "Broadcast 记录失败: $e")
-            }
-        }
+        StatsManager.recordRequests(results, context)
+        StatsManager.recordHeartbeat(context)
+        StatsManager.recordHandshake(pkg = trustedCreator, version = null, process = reportProc, context = context)
+        Log.i(TAG, "通过 Broadcast 成功记录重定向 (${results.size} 条)")
     }
 }

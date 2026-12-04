@@ -3,6 +3,7 @@ package io.github.jh_mmm.biliaccelerator.core
 import android.os.IBinder
 import com.google.gson.Gson
 import io.github.jh_mmm.biliaccelerator.hook.RemoteClient
+import io.github.jh_mmm.biliaccelerator.provider.RewriteReportPayload
 import io.github.jh_mmm.biliaccelerator.provider.RewriteResultDto
 import io.github.jh_mmm.biliaccelerator.provider.XposedServiceProvider
 import io.github.jh_mmm.biliaccelerator.ui.MainActivity
@@ -625,6 +626,23 @@ class ActivationStateTest {
             "MIUIX",
             io.github.jh_mmm.biliaccelerator.ui.theme.UiStyle.MIUIX.label
         )
+    }
+
+    @Test
+    fun statsPayloadKeepsValidEntriesWhenOneEntryIsMalformed() {
+        val edge = RewriteResultDto(
+            originalHost = "media.hdslb.com",
+            targetHost = "media.hdslb.com",
+            reason = "edge-bound-pass"
+        )
+        val btr = edge.copy(reason = "BTR 分片加速", isBtr = true, btrBytes = 1024L)
+        val batch = gson.toJson(listOf(edge, "invalid entry", null, mapOf("btrBytes" to listOf(1)), btr))
+
+        val decoded = RewriteReportPayload.decode(batch)
+
+        assertEquals(listOf(edge.reason, btr.reason), decoded.map { it.reason })
+        assertEquals(1024L, decoded.last().btrBytes)
+        assertTrue(RewriteReportPayload.decode(gson.toJson(List(201) { edge })).isEmpty())
     }
 
     @Test

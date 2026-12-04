@@ -77,8 +77,14 @@ object DebugReportExporter {
             throw IOException("非法 Debug 报告文件名")
         }
         val file = File(directory, safeName)
-        file.writeText(content, Charsets.UTF_8)
-        return file
+        var written = false
+        try {
+            file.writeText(content, Charsets.UTF_8)
+            written = true
+            return file
+        } finally {
+            if (!written) deleteCacheFile(file)
+        }
     }
 
     fun copyCacheFileToUri(context: Context, uri: Uri, file: File) {

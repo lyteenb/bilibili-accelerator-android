@@ -93,6 +93,97 @@ class BtrProxyResponseTest {
         }
     }
 
+    @Test
+    fun preferredFallbackFailureStillTriesTheDisplacedRelay() {
+        val original = "https://pool-reserve.mcdn.bilivideo.com/upgcxcode/10/20/pool-reserve.m4s"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val secondRelay = wrap("proxy-tf-all-tx.bilivideo.com", original)
+        val native = "https://pool-reserve-backup.bilivideo.com/upgcxcode/10/20/pool-reserve.m4s"
+        val media = session(relay, listOf(native), original, maxNodes = 2)
+        val content = ByteArray(240_000) { (it % 251).toByte() }
+        val sample = BtrMediaSample(content.size.toLong(), 0, content.copyOfRange(0, 65536))
+        media.cacheSample(sample, "video/mp4", relay).markVerified(native)
+        media.recordSuccessfulAuthFallback(native)
+        val calls = ConcurrentLinkedQueue<String>()
+
+        val seek = run(media, "bytes=130000-130099") { request ->
+            val url = request.url.toString()
+            calls.add(url)
+            when (url) {
+                native -> response(request, 404)
+                relay -> response(request, 403)
+                secondRelay -> rangedResponse(request, content)
+                else -> error("Unexpected upstream source")
+            }
+        }
+
+        assertEquals("HTTP/1.1 206 Partial Content", seek.status)
+        assertArrayEquals(content.copyOfRange(130000, 130100), seek.body)
+        assertEquals(listOf(native, relay, secondRelay), calls.distinct())
+    }
+
+    @Test(timeout = 5000)
+    fun directFallbackTimesOutAcrossRedirectsAndUsesRelay() {
+        val original = primary.replace("test.m4s", "direct-deadline.m4s")
+        val redirected = backup.replace("test.m4s", "direct-deadline.m4s")
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val media = session(relay, original = original, maxNodes = 1)
+        media.armDirectFallback()
+        val cancelled = CountDownLatch(1)
+        val calls = ConcurrentLinkedQueue<String>()
+        val content = byteArrayOf(42)
+
+        val result = run(
+            media, "bytes=0-0", probeTimeoutMs = 250, createCall = { request ->
+                val url = request.url.toString()
+                calls.add(url)
+                when (url) {
+                    original -> FakeCall(request) { response(it, 302, location = redirected) }
+                    redirected -> object : Call by FakeCall(request, {
+                        check(cancelled.await(2, TimeUnit.SECONDS))
+                        throw EOFException("fixture cancelled before headers")
+                    }) {
+                        override fun cancel() = cancelled.countDown()
+                    }
+                    relay -> FakeCall(request) { rangedResponse(it, content) }
+                    else -> error("Unexpected upstream source")
+                }
+            }
+        ) { error("Expected custom call") }
+
+        assertEquals(0L, cancelled.count)
+        assertEquals(listOf(original, redirected, relay), calls.distinct())
+        assertEquals("HTTP/1.1 206 Partial Content", result.status)
+        assertArrayEquals(content, result.body)
+    }
+
+    @Test(timeout = 5000)
+    fun acceptedDirectPartialResponseCanStreamPastHeaderDeadline() {
+        val original = primary.replace("test.m4s", "direct-stream.m4s")
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val media = session(relay, original = original, maxNodes = 1)
+        media.armDirectFallback()
+        val cancelled = CountDownLatch(1)
+
+        val result = run(
+            media, "bytes=0-0", probeTimeoutMs = 250, createCall = { request ->
+                assertEquals(original, request.url.toString())
+                object : Call by FakeCall(request, {
+                    response(it, 206, contentRange = "bytes 0-0/1", contentLength = 1)
+                        .newBuilder().body(oneByteBody {
+                            check(!cancelled.await(700, TimeUnit.MILLISECONDS))
+                            42
+                        }).build()
+                }) {
+                    override fun cancel() = cancelled.countDown()
+                }
+            }
+        ) { error("Expected custom call") }
+
+        assertEquals("HTTP/1.1 206 Partial Content", result.status)
+        assertArrayEquals(byteArrayOf(42), result.body)
+    }
+
     @Test(timeout = 8500)
     fun waitingFirstChunkSeesNativeFallbackAuthorizedByLaterChunk() {
         val original = "https://parallel-403.mcdn.bilivideo.com/upgcxcode/10/20/parallel-403.m4s"

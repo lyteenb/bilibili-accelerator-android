@@ -52,7 +52,8 @@ internal object BtrHttpClient {
         host: String,
         isAudio: Boolean,
         stream: BtrCallRegistry.Stream,
-        wait: Boolean
+        wait: Boolean,
+        deadlineNanos: Long? = null
     ): HostLease? {
         val key = host.lowercase(Locale.ROOT) to isAudio
         val slots = synchronized(hostSlots) {
@@ -61,7 +62,7 @@ internal object BtrHttpClient {
         }
         var acquired = false
         try {
-            acquired = acquireSlot(slots.permits, stream, wait)
+            acquired = acquireSlot(slots.permits, stream, wait, deadlineNanos)
             if (!acquired) return null
             return HostLease {
                 slots.permits.release()
@@ -72,13 +73,16 @@ internal object BtrHttpClient {
         }
     }
 
-    fun acquireSlot(slot: Semaphore, stream: BtrCallRegistry.Stream, wait: Boolean): Boolean {
+    fun acquireSlot(
+        slot: Semaphore, stream: BtrCallRegistry.Stream, wait: Boolean, deadlineNanos: Long? = null
+    ): Boolean {
         if (stream.isClosed) throw IOException("Stream canceled")
         if (!wait) return slot.tryAcquire(0L, TimeUnit.NANOSECONDS)
 
         val deadline = System.nanoTime() + slotWaitNanos
         while (!stream.isClosed) {
-            val remaining = deadline - System.nanoTime()
+            val now = System.nanoTime()
+            val remaining = minOf(deadline - now, deadlineNanos?.minus(now) ?: Long.MAX_VALUE)
             if (remaining <= 0L) return false
             if (slot.tryAcquire(minOf(remaining, slotPollNanos), TimeUnit.NANOSECONDS)) return true
         }

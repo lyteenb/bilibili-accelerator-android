@@ -9,6 +9,8 @@ import android.os.Binder
 import android.os.Bundle
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonElement
+import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
 import io.github.jh_mmm.biliaccelerator.BuildConfig
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
@@ -60,6 +62,57 @@ data class RewriteResultDto(
             btrCdnCount = (btrCdnCount ?: 0).coerceIn(0, 64),
             btrAvgLatencyMs = (btrAvgLatencyMs ?: 0L).coerceIn(0L, 600_000L)
         )
+    }
+}
+
+internal object RewriteReportPayload {
+    private val gson = Gson()
+    private val knownReasons = setOf(
+        "szbdyd-source", "mountaintoys-source", "mcdn-proxy", "pcdn-host", "mcdn-host", "force-upos",
+        "ok", "already-proxied", "ignored", "parse-failed", "loopback-pass", "drm-protected",
+        "episode-preview-pass", "edge-bound-pass", BiliAcceleratorCore.SAFE_FALLBACK_REASON
+    )
+
+    fun decode(batchJson: String?, singleJson: String? = null): List<RewriteResult> {
+        if (!IpcSecurity.isJsonSizeAllowed(batchJson) || !IpcSecurity.isJsonSizeAllowed(singleJson)) {
+            return emptyList()
+        }
+        return try {
+            if (!batchJson.isNullOrEmpty()) {
+                val array = JsonParser.parseString(batchJson).takeIf { it.isJsonArray }?.asJsonArray
+                    ?: return emptyList()
+                if (array.size() > StatsProvider.MAX_BATCH_SIZE) return emptyList()
+                array.mapNotNull(::decodeItem)
+            } else if (!singleJson.isNullOrEmpty()) {
+                listOfNotNull(decodeItem(JsonParser.parseString(singleJson)))
+            } else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun decodeItem(item: JsonElement): RewriteResult? {
+        if (!item.isJsonObject) return null
+        return try {
+            gson.fromJson(item, RewriteResultDto::class.java)?.toDomain()?.takeIf(::isValid)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isValid(item: RewriteResult): Boolean {
+        val orig = item.originalHost
+        val target = item.targetHost
+        val reason = item.reason
+        val knownReason = reason in knownReasons || reason.startsWith("live-") ||
+            reason.startsWith("akamai-") || reason.startsWith("BTR")
+        if (orig.isBlank() || target.isBlank() || !knownReason) return false
+        if (item.isBtr || target.startsWith("127.0.0.1") || target.contains("BTR") ||
+            target.contains("镜像")
+        ) return true
+        return BiliAcceleratorCore.isBiliFamilyHost(orig) || BiliAcceleratorCore.isBiliFamilyHost(target) ||
+            BiliAcceleratorCore.isOfficialBiliHost(orig) || BiliAcceleratorCore.isOfficialBiliHost(target) ||
+            BiliAcceleratorCore.CANDIDATE_POOL.contains(target) || BiliAcceleratorCore.isIpAddress(orig)
     }
 }
 
@@ -273,28 +326,14 @@ class StatsProvider : ContentProvider() {
                 response.putString(EXTRA_DEBUG_RESULT, result.name)
             }
             METHOD_RECORD_BATCH_REWRITE -> {
-                val json = extras?.getString(EXTRA_REWRITE_BATCH_JSON)
-                if (!json.isNullOrEmpty()) {
-                    if (!IpcSecurity.isJsonSizeAllowed(json)) {
-                        response.putBoolean(EXTRA_SUCCESS, false)
-                        log("批量记录重定向失败：JSON 超限")
-                    } else {
-                        try {
-                            val listType = object : TypeToken<List<RewriteResultDto>>() {}.type
-                            val dtos: List<RewriteResultDto> = gson.fromJson(json, listType)
-                            val validResults = dtos.take(MAX_BATCH_SIZE).mapNotNull { it.toDomain() }
-                            StatsManager.recordRequests(validResults, ctx)
-                            StatsManager.recordHeartbeat(ctx)
-                            response.putBoolean(EXTRA_SUCCESS, true)
-                            log("已批量记录媒体请求: ${validResults.size} 条记录 (来自 uid=$uid)")
-                        } catch (e: Exception) {
-                            response.putBoolean(EXTRA_SUCCESS, false)
-                            log("批量记录重定向失败: $e")
-                        }
-                    }
+                val validResults = RewriteReportPayload.decode(extras?.getString(EXTRA_REWRITE_BATCH_JSON))
+                response.putBoolean(EXTRA_SUCCESS, validResults.isNotEmpty())
+                if (validResults.isNotEmpty()) {
+                    StatsManager.recordRequests(validResults, ctx)
+                    StatsManager.recordHeartbeat(ctx)
+                    log("已批量记录媒体请求: ${validResults.size} 条记录 (来自 uid=$uid)")
                 } else {
-                    response.putBoolean(EXTRA_SUCCESS, false)
-                    log("批量记录重定向失败：extras 为空 (来自 uid=$uid)")
+                    log("忽略空批次或无有效条目的统计批次 (来自 uid=$uid)")
                 }
             }
             METHOD_GET_CONFIG -> {
