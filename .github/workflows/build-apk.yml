@@ -128,6 +128,31 @@ jobs:
           fi
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
 
+      - name: Verify published version and signing certificate
+        if: steps.classify_ref.outputs.is_release == 'true'
+        shell: bash
+        env:
+          RELEASE_CERT_SHA256: ${{ vars.RELEASE_CERT_SHA256 || '4745113d4231546e2c51d8eb45daf2d399cde23cbd4d60daed65676f4ef254d8' }}
+        run: |
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=app/build/outputs/apk/release/app-release.apk
+          version="${GITHUB_REF_NAME#v}"
+          code="$(sed -nE 's/^[[:space:]]*val appVersionCode = ([1-9][0-9]*)[[:space:]]*$/\1/p' app/build.gradle.kts)"
+          metadata="$("$tools/aapt" dump badging "$apk")"
+          package_line="${metadata%%$'\n'*}"
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          expected="package: name='io.github.jh_mmm.biliaccelerator' versionCode='$code' versionName='$version'"
+          if [[ "$package_line" != "$expected" && "$package_line" != "$expected "* ]]; then
+            echo "::error::The release tag and APK version metadata do not match."
+            exit 1
+          fi
+          signature="$("$tools/apksigner" verify --print-certs "$apk")"
+          actual="$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([a-fA-F0-9]{64})$/\1/p' <<< "$signature")"
+          if [[ ! "$RELEASE_CERT_SHA256" =~ ^[a-fA-F0-9]{64}$ || "${actual,,}" != "${RELEASE_CERT_SHA256,,}" ]]; then
+            echo "::error::The APK is not signed with the configured release certificate."
+            exit 1
+          fi
+
       - name: Prepare APK Artifacts
         id: prepare_artifact
         shell: bash
@@ -172,10 +197,21 @@ jobs:
           persist-credentials: false
 
       - name: Extract Tag Release Notes
+        shell: bash
         run: |
           TAG_NAME="${GITHUB_REF#refs/tags/}"
-          git tag -l --format='%(contents)' "$TAG_NAME" > release_notes.md
-          cat release_notes.md
+          git check-ref-format "refs/tags/$TAG_NAME"
+          notes_ref="refs/release-notes/$GITHUB_RUN_ID"
+          git fetch --no-tags origin "refs/tags/$TAG_NAME:$notes_ref"
+          if [[ "$(git cat-file -t "$notes_ref")" != tag || "$(git rev-parse "$notes_ref^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::The release tag must be annotated and point at the built commit."
+            exit 1
+          fi
+          git for-each-ref --format='%(contents)' "$notes_ref" > release_notes.md
+          if ! grep -q '[^[:space:]]' release_notes.md; then
+            echo "::error::The annotation has no release notes."
+            exit 1
+          fi
 
       - name: Download APK from Artifacts
         uses: actions/download-artifact@v4
