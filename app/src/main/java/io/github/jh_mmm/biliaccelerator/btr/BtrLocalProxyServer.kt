@@ -158,7 +158,7 @@ object BtrLocalProxyServer {
                 val stream = openStream(proxy, socket, sessionId) ?: return
                 stream.use {
                     downstream.attachStream(stream, progressTimeoutNanos)
-                    val userAgent = request.headers["user-agent"]?.trim()?.takeIf(::isUsableClientUserAgent)?.take(1024)
+                    val userAgent = request.headers["user-agent"]
                     val referer = request.headers["referer"]
                     BtrChunkEngine.pipeStream(
                         session, range, head, output, stream,

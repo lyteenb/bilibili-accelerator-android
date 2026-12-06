@@ -658,7 +658,18 @@ object BiliAcceleratorCore {
         if (!config.proxyMcdn || hasDrmSignal(url)) return false
         val parsed = parseUri(url) ?: return false
         val isMcdn = isMcdnHost(parsed.host) || parsed.queryParam("os").equals("mcdn", ignoreCase = true)
-        return isMcdn && shouldProxyMcdn(true, parsed.path, config)
+        if (!shouldProxyMcdn(isMcdn, parsed.path, config)) return false
+        val hostBound = hasHostBoundSignature(parsed)
+        return !(hostBound && isAkamaiHost(parsed.host)) && schedulerSourceHost(parsed, hostBound) == null
+    }
+
+    private fun schedulerSourceHost(parsed: ParsedUri, hostBound: Boolean): String? {
+        if (hostBound || !(parsed.host.endsWith(".szbdyd.com", ignoreCase = true) ||
+                parsed.host.endsWith(".mountaintoys.cn", ignoreCase = true))
+        ) return null
+        val source = cleanHost(parsed.queryParam("xy_usource"))
+        val host = source.substringBefore(':')
+        return host.takeIf { isValidHost(source) && isBiliCdnHost(it) }
     }
 
     fun safeDirectFallbackUrl(rawUrl: String): String? {
@@ -743,31 +754,24 @@ object BiliAcceleratorCore {
         }
 
         // 1. szbdyd / mountaintoys 调度器：直接恢复 xy_usource 参数所携带的真实原生 CDN 域名
-        val isScheduler = hostname.endsWith(".szbdyd.com", ignoreCase = true) ||
-                hostname.endsWith(".mountaintoys.cn", ignoreCase = true)
-        if (isScheduler && !hostBound) {
-            val rawSource = parsed.queryParam("xy_usource")
-            val cleanedSource = cleanHost(rawSource)
-            val hostOnly = cleanedSource.substringBefore(':')
-            if (isValidHost(cleanedSource) && isBiliCdnHost(hostOnly)) {
-                val rewritten = parsed.replaceAuthority(hostOnly)
-                val baseReason = if (hostname.endsWith(".mountaintoys.cn", ignoreCase = true)) "mountaintoys-source" else "szbdyd-source"
-                if (rewritten != original) {
-                    return RewriteResult(
-                        changed = true,
-                        originalUrl = original,
-                        finalUrl = rewritten,
-                        originalHost = hostname,
-                        targetHost = hostOnly,
-                        reason = baseReason,
-                        isPcdn = true,
-                        isMcdn = false,
-                        segmentKey = segKey
-                    )
-                } else {
-                    return noChange(original, "ok", isPcdn = true, segmentKey = segKey)
-                }
+        val sourceHost = schedulerSourceHost(parsed, hostBound)
+        if (sourceHost != null) {
+            val rewritten = parsed.replaceAuthority(sourceHost)
+            val reason = if (hostname.endsWith(".mountaintoys.cn")) "mountaintoys-source" else "szbdyd-source"
+            if (rewritten != original) {
+                return RewriteResult(
+                    changed = true,
+                    originalUrl = original,
+                    finalUrl = rewritten,
+                    originalHost = hostname,
+                    targetHost = sourceHost,
+                    reason = reason,
+                    isPcdn = true,
+                    isMcdn = false,
+                    segmentKey = segKey
+                )
             }
+            return noChange(original, "ok", isPcdn = true, segmentKey = segKey)
         }
 
         // 2. MCDN 节点处理：支持 proxy-all / proxy-v1 策略（旧值 replace 自动归一化为 proxy-all）

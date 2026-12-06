@@ -126,6 +126,54 @@ class BtrProxyResponseTest {
     }
 
     @Test(timeout = 5000)
+    fun proxyPolicySkipsBlockedCandidateAndUsesDirectBackup() {
+        val blocked = primary.replace("test.m4s", "proxy-policy.m4s")
+        val allowed = backup.replace("test.m4s", "proxy-policy.m4s")
+        val media = session(blocked, listOf(allowed), maxNodes = 2)
+        val content = byteArrayOf(42)
+        val calls = mutableListOf<String>()
+
+        val result = run(media, "bytes=0-0", canUseDirectRoute = { it != blocked }) { request ->
+            calls += request.url.toString()
+            rangedResponse(request, content)
+        }
+
+        assertEquals(listOf(allowed), calls)
+        assertEquals("HTTP/1.1 206 Partial Content", result.status)
+        assertArrayEquals(content, result.body)
+    }
+
+    @Test(timeout = 5000)
+    fun proxyPolicyChecksRedirectPathOnSameHostBeforeOpeningCall() {
+        val original = primary.replace("test.m4s", "proxy-redirect.m4s")
+        val redirected = "$original?route=proxy"
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", original)
+        val media = session(relay, original = original, maxNodes = 1)
+        media.armDirectFallback()
+        val content = byteArrayOf(42)
+        val calls = mutableListOf<String>()
+        val checked = mutableListOf<String>()
+
+        val result = run(media, "bytes=0-0", canUseDirectRoute = { url ->
+            checked += url
+            url != redirected
+        }) { request ->
+            val url = request.url.toString()
+            calls += url
+            when (url) {
+                original -> response(request, 302, location = redirected)
+                relay -> rangedResponse(request, content)
+                else -> error("Unexpected upstream source")
+            }
+        }
+
+        assertEquals(listOf(original, redirected, relay), checked.distinct())
+        assertEquals(listOf(original, relay), calls.distinct())
+        assertEquals("HTTP/1.1 206 Partial Content", result.status)
+        assertArrayEquals(content, result.body)
+    }
+
+    @Test(timeout = 5000)
     fun directFallbackTimesOutAcrossRedirectsAndUsesRelay() {
         val original = primary.replace("test.m4s", "direct-deadline.m4s")
         val redirected = backup.replace("test.m4s", "direct-deadline.m4s")
@@ -1214,33 +1262,27 @@ class BtrProxyResponseTest {
     }
 
     @Test
-    fun unusablePlayerUserAgentFallsBackToSessionOrDefaultAgent() {
+    fun genericPlayerUserAgentReusesTheLastUsableAgentInThisSession() {
         val media = session(primary.replace("test.m4s", "ua-filter.m4s"), maxNodes = 1)
-        media.userAgent = "Mozilla/5.0 BiliDroid/8.0.0 (bbcallen@gmail.com)"
         val content = ByteArray(1024) { (it % 251).toByte() }
         val seenAgents = mutableListOf<String?>()
 
-        run(media, range = "bytes=0-1023", userAgent = "Lavf/58.76.100") { req ->
-            seenAgents += req.header("User-Agent")
-            rangedResponse(req, content)
+        fun request(userAgent: String?): String? {
+            seenAgents.clear()
+            run(media, range = "bytes=0-1023", userAgent = userAgent) { req ->
+                seenAgents += req.header("User-Agent")
+                rangedResponse(req, content)
+            }
+            return seenAgents.single()
         }
-        assertEquals(listOf("Mozilla/5.0 BiliDroid/8.0.0 (bbcallen@gmail.com)"), seenAgents)
 
-        media.userAgent = "Dalvik/2.1.0 (Linux; U; Android 14)"
-        seenAgents.clear()
-        run(media, range = "bytes=0-1023", userAgent = "stagefright/1.2") { req ->
-            seenAgents += req.header("User-Agent")
-            rangedResponse(req, content)
-        }
-        assertTrue(seenAgents.single()?.contains("BiliApp/") == true)
+        assertTrue(request("stagefright/1.2")?.contains("BiliApp/") == true)
+        assertNull(media.userAgent)
 
-        seenAgents.clear()
         val customAgent = "Mozilla/5.0 BiliDroid/8.1.0 (custom)"
-        run(media, range = "bytes=0-1023", userAgent = customAgent) { req ->
-            seenAgents += req.header("User-Agent")
-            rangedResponse(req, content)
-        }
-        assertEquals(listOf(customAgent), seenAgents)
+        assertEquals(customAgent, request(customAgent))
+        assertEquals(customAgent, request("Lavf/58.76.100"))
+        assertEquals(customAgent, request(null))
     }
 
     private fun run(
@@ -1251,13 +1293,15 @@ class BtrProxyResponseTest {
         probeTimeoutMs: Long = 7_000L,
         userAgent: String? = null,
         createCall: ((Request) -> Call)? = null,
+        canUseDirectRoute: (String) -> Boolean = BtrHttpClient::canUseDirectRoute,
         responder: (Request) -> Response
     ): LocalResponse {
         val output = ByteArrayOutputStream()
         BtrCallRegistry().open(session.sessionId).use { stream ->
             BtrChunkEngine.pipeStream(
                 session, if (head) BtrRangeRequest.Full else requireNotNull(BtrRangeRequest.parse(range)),
-                head, output, stream, 3, 128, false, false, 12345, userAgent, referer, probeTimeoutMs
+                head, output, stream, 3, 128, false, false, 12345, userAgent, referer, probeTimeoutMs,
+                canUseDirectRoute = canUseDirectRoute
             ) { _, request -> createCall?.invoke(request) ?: FakeCall(request, responder) }
         }
         val bytes = output.toByteArray()

@@ -471,6 +471,28 @@ class BiliAcceleratorCoreTest {
     }
 
     @Test
+    fun schedulerSourceDoesNotRequireRelayUnlessItCannotBeRestored() {
+        val official = "upos-sz-mirrorcos.bilivideo.com"
+        for (scheduler in listOf("edge.szbdyd.com", "edge.mountaintoys.cn")) {
+            val direct = "https://$scheduler/upgcxcode/10/20/test.m4s?os=mcdn&xy_usource=$official"
+            val signed = "$direct&deadline=1700000000"
+            val invalid = direct.replace(official, "example.net")
+            for (strategy in listOf("replace", "proxy-all", "proxy-v1")) {
+                val config = defaultConfig.copy(mcdnStrategy = strategy)
+                assertFalse(BiliAcceleratorCore.usesRelay(direct, config))
+                val rewritten = BiliAcceleratorCore.rewriteUrl(direct, config)
+                assertEquals(official, rewritten.targetHost)
+                assertFalse(BiliAcceleratorCore.isRelayWrapper(rewritten.finalUrl))
+            }
+            for (url in listOf(signed, invalid)) {
+                val config = defaultConfig.copy(mcdnStrategy = "proxy-all")
+                assertTrue(BiliAcceleratorCore.usesRelay(url, config))
+                assertEquals(url, BiliAcceleratorCore.unwrapRelayUrl(BiliAcceleratorCore.rewriteUrl(url, config).finalUrl))
+            }
+        }
+    }
+
+    @Test
     fun testAkamaiHandling() {
         val akamaiUrl = "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/54/12/34567.m4s?token=xyz"
 

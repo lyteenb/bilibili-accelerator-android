@@ -1,7 +1,10 @@
 package io.github.jh_mmm.biliaccelerator.ui.settings
 
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.ExperimentalAnimationApi
+import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -105,7 +108,7 @@ enum class SettingsSubPage {
     BTR
 }
 
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, ExperimentalAnimationApi::class)
 @Composable
 fun SettingsScreen(
     config: AcceleratorConfig,
@@ -120,6 +123,16 @@ fun SettingsScreen(
     bottomContentPadding: Dp = 80.dp
 ) {
     var currentSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MAIN) }
+    val reducedMotion = LocalReducedMotion.current
+    val subPageState = remember { SeekableTransitionState(currentSubPage) }
+    val subPageTransition = rememberTransition(subPageState, label = "settings_subpage_crossfade")
+    var backGestureActive by remember { mutableStateOf(false) }
+    LaunchedEffect(currentSubPage, backGestureActive, reducedMotion) {
+        if (!backGestureActive) {
+            if (reducedMotion) subPageState.snapTo(currentSubPage)
+            else subPageState.animateTo(currentSubPage)
+        }
+    }
     val moduleDisabledReason = if (config.enabled) null else {
         stringResource(R.string.summary_requires_setting, stringResource(R.string.label_module_enabled))
     }
@@ -139,8 +152,19 @@ fun SettingsScreen(
     var showThemeModeDialog by rememberSaveable { mutableStateOf(false) }
     var showConfirmClearDialog by rememberSaveable { mutableStateOf(false) }
 
-    BackHandler(enabled = currentSubPage != SettingsSubPage.MAIN) {
-        currentSubPage = SettingsSubPage.MAIN
+    PredictiveBackHandler(enabled = currentSubPage != SettingsSubPage.MAIN) { progress ->
+        backGestureActive = true
+        try {
+            if (!reducedMotion && subPageState.currentState != currentSubPage) {
+                subPageState.snapTo(currentSubPage)
+            }
+            progress.collect {
+                if (!reducedMotion) subPageState.seekTo(it.progress, SettingsSubPage.MAIN)
+            }
+            currentSubPage = SettingsSubPage.MAIN
+        } finally {
+            backGestureActive = false
+        }
     }
 
     // Dialog 1: Select UPOS
@@ -262,10 +286,8 @@ fun SettingsScreen(
         )
     }
 
-    Crossfade(
-        targetState = currentSubPage,
-        animationSpec = if (LocalReducedMotion.current) snap() else tween(),
-        label = "settings_subpage_crossfade"
+    subPageTransition.Crossfade(
+        animationSpec = if (reducedMotion) snap() else tween()
     ) { subPage ->
         when (subPage) {
             SettingsSubPage.MAIN -> {

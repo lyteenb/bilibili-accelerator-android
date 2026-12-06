@@ -287,6 +287,7 @@ object BtrChunkEngine {
         val callFactory: (OkHttpClient, Request) -> Call,
         val trace: BtrRequestTrace?,
         val probeTimeoutMs: Long,
+        val canUseDirectRoute: (String) -> Boolean,
         val excludedFallbackUrl: String? = null,
         val seekAuthFallback: SeekAuthFallback? = null,
         val failures: AtomicInteger = AtomicInteger(),
@@ -326,8 +327,11 @@ object BtrChunkEngine {
         RANGE(8, "range"),
         INVALID(16, "invalid"),
         PROBE_TIMEOUT(32, "probe_timeout"),
-        SLOT_BUSY(64, "slots_busy")
+        SLOT_BUSY(64, "slots_busy"),
+        PROXY_POLICY(128, "proxy_policy")
     }
+
+    private class ProxyRequired : IOException("System proxy required")
 
     private fun failBeforeResponse(
         source: SourceRequest,
@@ -374,15 +378,17 @@ object BtrChunkEngine {
         userAgent: String?,
         referer: String?,
         probeTimeoutMs: Long = PROBE_ROUTE_TIMEOUT_MS,
+        canUseDirectRoute: (String) -> Boolean = BtrHttpClient::canUseDirectRoute,
         callFactory: (OkHttpClient, Request) -> Call = OkHttpClient::newCall
     ) {
         val effectiveUserAgent = userAgent?.trim()?.takeIf(BtrLocalProxyServer::isUsableClientUserAgent)?.take(1024)
+            ?.also { session.userAgent = it }
             ?: session.userAgent?.trim()?.takeIf(BtrLocalProxyServer::isUsableClientUserAgent)?.take(1024)
             ?: DEFAULT_USER_AGENT
         val source = SourceRequest(
             session, stream, effectiveUserAgent,
             BtrHttpSafety.validatedPlayerReferer(referer), callFactory,
-            BtrRequestTrace.start(session, head, range.isPartial), probeTimeoutMs
+            BtrRequestTrace.start(session, head, range.isPartial), probeTimeoutMs, canUseDirectRoute
         )
         try {
             pipeResponse(source, range, head, out, concurrency, chunkSizeKb, autoConcurrency, autoChunkSize, proxyPort)
@@ -753,9 +759,11 @@ object BtrChunkEngine {
         var redirectNanos = 0L
         repeat(5) {
             if (deadlineNanos != null && System.nanoTime() - deadlineNanos >= 0L) throw BtrProbeTimeout()
-            if (!BtrHttpSafety.isAllowedUpstreamUrl(current.url.toString())) {
+            val upstreamUrl = current.url.toString()
+            if (!BtrHttpSafety.isAllowedUpstreamUrl(upstreamUrl)) {
                 throw IOException("Blocked unsafe upstream URL")
             }
+            if (!source.canUseDirectRoute(upstreamUrl)) throw ProxyRequired()
             val slots = BtrHttpClient.acquireHost(
                 current.url.host, source.session.isAudio, source.stream, waitForHost, deadlineNanos
             ) ?: run {
@@ -1334,6 +1342,10 @@ object BtrChunkEngine {
 
     private fun handleNetworkError(source: SourceRequest, url: String, error: IOException) {
         if (source.stream.isClosed) return
+        if (error is ProxyRequired) {
+            source.recordFailure(RouteFailure.PROXY_POLICY)
+            return
+        }
         val reason = error.message.orEmpty()
         if (reason.startsWith("Blocked unsafe upstream")) {
             rejectUrl(source, url, "unsafe_upstream")
