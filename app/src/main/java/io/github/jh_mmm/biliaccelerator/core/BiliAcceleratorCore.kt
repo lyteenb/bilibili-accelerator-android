@@ -663,9 +663,16 @@ object BiliAcceleratorCore {
         return !(hostBound && isAkamaiHost(parsed.host)) && schedulerSourceHost(parsed, hostBound) == null
     }
 
+    private fun isSchedulerHost(hostname: String): Boolean {
+        val host = hostname.lowercase()
+        return host == "szbdyd.com" || host.endsWith(".szbdyd.com") ||
+            host == "mountaintoys.cn" || host.endsWith(".mountaintoys.cn")
+    }
+
     private fun schedulerSourceHost(parsed: ParsedUri, hostBound: Boolean): String? {
-        if (hostBound || !(parsed.host.endsWith(".szbdyd.com", ignoreCase = true) ||
-                parsed.host.endsWith(".mountaintoys.cn", ignoreCase = true))
+        if (hostBound || !isSchedulerHost(parsed.host)) return null
+        if (parsed.queryParam("os").equals("mcdn", ignoreCase = true) ||
+            parsed.path.startsWith("/v1/resource/", ignoreCase = true)
         ) return null
         val source = cleanHost(parsed.queryParam("xy_usource"))
         val host = source.substringBefore(':')
@@ -757,7 +764,7 @@ object BiliAcceleratorCore {
         val sourceHost = schedulerSourceHost(parsed, hostBound)
         if (sourceHost != null) {
             val rewritten = parsed.replaceAuthority(sourceHost)
-            val reason = if (hostname.endsWith(".mountaintoys.cn")) "mountaintoys-source" else "szbdyd-source"
+            val reason = if (hostname == "mountaintoys.cn" || hostname.endsWith(".mountaintoys.cn")) "mountaintoys-source" else "szbdyd-source"
             if (rewritten != original) {
                 return RewriteResult(
                     changed = true,
@@ -836,6 +843,11 @@ object BiliAcceleratorCore {
                     return noChange(original, "ok", isMcdn = true, segmentKey = segKey)
                 }
             }
+        }
+
+        // /v1/resource/ 依赖边缘中继鉴权，普通 UPOS 节点不支持并会直接 403；即使非 MCDN 或已关闭中继也禁止替换为普通 UPOS
+        if (parsed.path.startsWith("/v1/resource/", ignoreCase = true)) {
+            return noChange(original, "mcdn-v1-pass", isPcdn = isPcdn, isMcdn = isMcdn, segmentKey = segKey)
         }
 
         // 3. Akamai 节点处理：默认放行官方 Akamai 鉴权线路；仅在 rewriteAkamai 开启时重定向至首选 UPOS

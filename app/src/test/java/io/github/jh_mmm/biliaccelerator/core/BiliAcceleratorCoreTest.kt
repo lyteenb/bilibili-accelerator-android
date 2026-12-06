@@ -471,24 +471,50 @@ class BiliAcceleratorCoreTest {
     }
 
     @Test
-    fun schedulerSourceDoesNotRequireRelayUnlessItCannotBeRestored() {
+    fun schedulerSourceSkipsHostSwapForMcdnAndV1Resource() {
         val official = "upos-sz-mirrorcos.bilivideo.com"
         for (scheduler in listOf("edge.szbdyd.com", "edge.mountaintoys.cn")) {
-            val direct = "https://$scheduler/upgcxcode/10/20/test.m4s?os=mcdn&xy_usource=$official"
-            val signed = "$direct&deadline=1700000000"
-            val invalid = direct.replace(official, "example.net")
+            val plain = "https://$scheduler/upgcxcode/10/20/test.m4s?xy_usource=$official"
+            val mcdn = "https://$scheduler/upgcxcode/10/20/test.m4s?os=mcdn&xy_usource=$official"
+            val mcdnSigned = "$mcdn&deadline=1700000000"
+            val mcdnV1 = "https://$scheduler/v1/resource/10/20/test.m4s?os=mcdn&xy_usource=$official"
+            val plainV1 = "https://$scheduler/v1/resource/10/20/test.m4s?xy_usource=$official"
+
+            // 普通调度地址（不带 os=mcdn 且非 /v1/resource/）直接恢复 xy_usource，不走中继
             for (strategy in listOf("replace", "proxy-all", "proxy-v1")) {
                 val config = defaultConfig.copy(mcdnStrategy = strategy)
-                assertFalse(BiliAcceleratorCore.usesRelay(direct, config))
-                val rewritten = BiliAcceleratorCore.rewriteUrl(direct, config)
+                assertFalse(BiliAcceleratorCore.usesRelay(plain, config))
+                val rewritten = BiliAcceleratorCore.rewriteUrl(plain, config)
+                assertTrue(rewritten.changed)
                 assertEquals(official, rewritten.targetHost)
                 assertFalse(BiliAcceleratorCore.isRelayWrapper(rewritten.finalUrl))
             }
-            for (url in listOf(signed, invalid)) {
-                val config = defaultConfig.copy(mcdnStrategy = "proxy-all")
-                assertTrue(BiliAcceleratorCore.usesRelay(url, config))
-                assertEquals(url, BiliAcceleratorCore.unwrapRelayUrl(BiliAcceleratorCore.rewriteUrl(url, config).finalUrl))
+
+            // 带 os=mcdn 的调度地址跳过 xy_usource 换主机，在 proxy-all/replace 下走官方中继
+            for (strategy in listOf("replace", "proxy-all")) {
+                val config = defaultConfig.copy(mcdnStrategy = strategy)
+                for (url in listOf(mcdn, mcdnSigned, mcdnV1)) {
+                    assertTrue(BiliAcceleratorCore.usesRelay(url, config))
+                    val rewritten = BiliAcceleratorCore.rewriteUrl(url, config)
+                    assertEquals("mcdn-proxy", rewritten.reason)
+                    assertEquals(url, BiliAcceleratorCore.unwrapRelayUrl(rewritten.finalUrl))
+                }
             }
+
+            // proxy-v1 下 /v1/resource/ 仍走中继；带签名的 os=mcdn 放行不换主机
+            val proxyV1 = defaultConfig.copy(mcdnStrategy = "proxy-v1")
+            assertTrue(BiliAcceleratorCore.usesRelay(mcdnV1, proxyV1))
+            assertEquals(mcdnV1, BiliAcceleratorCore.unwrapRelayUrl(BiliAcceleratorCore.rewriteUrl(mcdnV1, proxyV1).finalUrl))
+            val signedResult = BiliAcceleratorCore.rewriteUrl(mcdnSigned, proxyV1)
+            assertFalse(signedResult.changed)
+            assertEquals("edge-bound-pass", signedResult.reason)
+
+            // 不带 os=mcdn 的 /v1/resource/ 调度地址既不走 xy_usource 也不得在 PCDN 拦截阶段换普通 UPOS
+            assertFalse(BiliAcceleratorCore.usesRelay(plainV1, defaultConfig))
+            val plainV1Result = BiliAcceleratorCore.rewriteUrl(plainV1, defaultConfig.copy(forceUpos = true))
+            assertFalse(plainV1Result.changed)
+            assertEquals(plainV1, plainV1Result.finalUrl)
+            assertEquals("mcdn-v1-pass", plainV1Result.reason)
         }
     }
 
