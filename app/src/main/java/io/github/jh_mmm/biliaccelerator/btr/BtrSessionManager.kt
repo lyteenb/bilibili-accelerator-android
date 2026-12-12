@@ -38,7 +38,7 @@ data class BtrMediaSession(
             .also { playbackDiagnosticId = it }
     }
 
-    internal val safeFallbackUrl = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl)
+    internal val safeFallbackUrl = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl, config?.allowDrmTechTypeOne ?: true)
     internal val isNativeAppStream = sequenceOf(originalUrl, primaryUrl).any { url ->
         BiliAcceleratorCore.unwrapRelayUrl(url)?.toHttpUrlOrNull()?.let(BtrHttpSafety::isNativeAppUrl) == true
     }
@@ -200,8 +200,8 @@ object BtrSessionManager {
             size > MAX_DIRECT_FALLBACKS
     }
 
-    private fun fallbackKey(url: String): FallbackKey? {
-        val direct = BiliAcceleratorCore.safeDirectFallbackUrl(url) ?: return null
+    private fun fallbackKey(url: String, allowDrmTechTypeOne: Boolean = true): FallbackKey? {
+        val direct = BiliAcceleratorCore.safeDirectFallbackUrl(url, allowDrmTechTypeOne) ?: return null
         val identity = BiliAcceleratorCore.mediaIdentity(direct) ?: return null
         return FallbackKey(cleanHost(direct), identity)
     }
@@ -219,10 +219,10 @@ object BtrSessionManager {
     }
 
     @Synchronized
-    internal fun activeDirectFallback(url: String): String? {
-        val key = fallbackKey(url) ?: return null
+    internal fun activeDirectFallback(url: String, allowDrmTechTypeOne: Boolean = true): String? {
+        val key = fallbackKey(url, allowDrmTechTypeOne) ?: return null
         val until = directFallbacks[key] ?: return null
-        if (until > monotonicMillis()) return BiliAcceleratorCore.safeDirectFallbackUrl(url)
+        if (until > monotonicMillis()) return BiliAcceleratorCore.safeDirectFallbackUrl(url, allowDrmTechTypeOne)
         directFallbacks.remove(key)
         return null
     }
@@ -306,12 +306,13 @@ object BtrSessionManager {
                 uri.path.contains("/upgcxcode/") &&
                 BiliAcceleratorCore.isBiliCdnHost(primaryHost) &&
                 !BiliAcceleratorCore.isAkamaiHost(primaryHost)
+        val allowDrm1 = config?.allowDrmTechTypeOne ?: true
         val deadlines = mutableMapOf<String, Long>()
         val nowSeconds = System.currentTimeMillis() / 1000L
         val sameMediaBackups = backupUrls.asSequence()
             .filter { BtrHttpSafety.isAllowedUpstreamUrl(it) && it != primaryUrl }
             .filter { !BiliAcceleratorCore.isLiveMediaUrl("", it) &&
-                !BiliAcceleratorCore.hasDrmSignal(it) && !BiliAcceleratorCore.isEpisodePreview(it) }
+                !BiliAcceleratorCore.hasDrmSignal(it, allowDrm1) && !BiliAcceleratorCore.isEpisodePreview(it) }
             .filter { identity != null && BiliAcceleratorCore.mediaIdentity(it) == identity }
             .distinct()
             .onEach { url ->
@@ -336,12 +337,12 @@ object BtrSessionManager {
             BiliAcceleratorCore.mediaIdentity(originalUrl) == identity
         ) {
             val originalHost = BiliAcceleratorCore.unwrapRelayUrl(originalUrl)?.let(::cleanHost).orEmpty()
-            val originalFallback = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl)
+            val originalFallback = BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl, allowDrm1)
             val configuredRelay = config?.let(BiliAcceleratorCore::resolveProxyHost)
             sameMediaBackups.firstOrNull { candidate ->
                 candidate != originalFallback && isSameRegion(originalHost, candidate) &&
                     !BiliAcceleratorCore.isUnsuitableMirrorHost(cleanHost(candidate), configuredRelay) &&
-                    BiliAcceleratorCore.safeDirectFallbackUrl(candidate) == candidate
+                    BiliAcceleratorCore.safeDirectFallbackUrl(candidate, allowDrm1) == candidate
             }
         } else null
         val finalBackups = (safeExplicitBackups + synthesized)
@@ -473,7 +474,8 @@ object BtrSessionManager {
         ) return emptyList()
 
         // 对齐 BTR Issue #47：中继地址（Relay/MCDN）与 DRM 版权流严禁作为 Donor 母本合成普通镜像
-        if (BiliAcceleratorCore.isRelayUrl(primaryUrl) || path.startsWith("/v1/resource/") || BiliAcceleratorCore.hasDrmSignal(primaryUrl)) {
+        val allowDrm1 = config?.allowDrmTechTypeOne ?: true
+        if (BiliAcceleratorCore.isRelayUrl(primaryUrl) || path.startsWith("/v1/resource/") || BiliAcceleratorCore.hasDrmSignal(primaryUrl, allowDrm1)) {
             return emptyList()
         }
 
@@ -526,7 +528,7 @@ object BtrSessionManager {
         val host = BiliAcceleratorCore.cleanHost(uri.host).lowercase()
         if (!BiliAcceleratorCore.isRelayWrapper(primaryUrl) ||
             !BtrHttpSafety.isAllowedUpstreamUrl(primaryUrl) ||
-            BiliAcceleratorCore.hasDrmSignal(primaryUrl) || BiliAcceleratorCore.isEpisodePreview(primaryUrl)
+            BiliAcceleratorCore.hasDrmSignal(primaryUrl, config?.allowDrmTechTypeOne ?: true) || BiliAcceleratorCore.isEpisodePreview(primaryUrl)
         ) return emptyList()
         // Swapping the relay may keep the inner signature intact, but never use a local URL as its source.
         val inner = BiliAcceleratorCore.unwrapRelayUrl(primaryUrl)?.let(BiliAcceleratorCore::parseUri)

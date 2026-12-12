@@ -64,13 +64,53 @@ class BiliAcceleratorCoreTest {
     @Test
     fun drmNegativesNeverOverrideAProtectedSignal() {
         val base = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/test.m4s?"
-        for (flag in listOf("drm_tech_type=0", "drm_tech_type=NONE", "has_drm=false", "other_drm_type=1")) {
-            assertFalse(flag, BiliAcceleratorCore.hasDrmSignal(base + flag))
+        for (flag in listOf("drm_tech_type=0", "drm_tech_type=1", "drm_tech_type=NONE", "has_drm=false", "other_drm_type=1")) {
+            assertFalse(flag, BiliAcceleratorCore.hasDrmSignal(base + flag, allowDrmTechTypeOne = true))
         }
-        for (flag in listOf("drm_type=01", "drm_type=0&DRM_TYPE=1", "drm_type=2&drm_type=0",
-            "drm_tech_type=1", "drm_tech_type=", "has_drm=true", "drm%5Ftype=2", "has_drm=0&pssh=abc")) {
-            assertTrue(flag, BiliAcceleratorCore.hasDrmSignal(base + flag))
+        assertTrue("drm_tech_type=1 blocked when toggle off", BiliAcceleratorCore.hasDrmSignal(base + "drm_tech_type=1", allowDrmTechTypeOne = false))
+        for (flag in listOf("drm_type=1", "drm_type=01", "drm_type=0&DRM_TYPE=1", "drm_type=2&drm_type=0",
+            "drm_tech_type=1&drm_tech_type=3", "drm_tech_type=1&drm_type=1", "drm_tech_type=1&pssh=abc",
+            "drm_tech_type=2", "drm_tech_type=", "has_drm=1", "has_drm=true", "drm%5Ftype=2", "has_drm=0&pssh=abc")) {
+            assertTrue(flag, BiliAcceleratorCore.hasDrmSignal(base + flag, allowDrmTechTypeOne = true))
         }
+    }
+
+    @Test
+    fun drmTechTypeOneToggleControlsRewriteAndRecordsDebugEvents() {
+        DebugEventBuffer.setEnabled(true)
+        try {
+            val pcdnNonDrm = "https://xy123.pcdn.bilivideo.com:4480/upgcxcode/10/20/test.m4s?drm_tech_type=1"
+            val pcdnMixedDrm = "$pcdnNonDrm&drm_tech_type=3"
+
+            val allowed = BiliAcceleratorCore.rewriteUrl(pcdnNonDrm, defaultConfig.copy(allowDrmTechTypeOne = true))
+            assertTrue(allowed.changed)
+            assertEquals("pcdn-host", allowed.reason)
+
+            val blockedByToggle = BiliAcceleratorCore.rewriteUrl(pcdnNonDrm, defaultConfig.copy(allowDrmTechTypeOne = false))
+            assertFalse(blockedByToggle.changed)
+            assertEquals("drm-protected", blockedByToggle.reason)
+
+            val blockedByConflict = BiliAcceleratorCore.rewriteUrl(pcdnMixedDrm, defaultConfig.copy(allowDrmTechTypeOne = true))
+            assertFalse(blockedByConflict.changed)
+            assertEquals("drm-protected", blockedByConflict.reason)
+
+            val drmLogs = DebugEventBuffer.snapshot().events.filter { it.category == "DRM" }.map { it.message }
+            assertTrue(drmLogs.any { it.contains("drm_tech_type=1") && it.contains("outcome=allowed_non_drm") && it.contains("allowDrmTechTypeOne=true") })
+            assertTrue(drmLogs.any { it.contains("drm_tech_type=1") && it.contains("outcome=blocked_by_setting") && it.contains("allowDrmTechTypeOne=false") })
+            assertTrue(drmLogs.any { it.contains("drm_tech_type=1") && it.contains("outcome=blocked_other_drm_signal") && it.contains("allowDrmTechTypeOne=true") })
+        } finally {
+            DebugEventBuffer.setEnabled(false)
+        }
+    }
+
+    @Test
+    fun legacyCachedConfigJsonDefaultsAllowDrmTechTypeOneToTrue() {
+        val legacyJson = """{"enabled":true,"targetHost":"upos-sz-mirrorcos.bilivideo.com"}"""
+        val parsed = io.github.jh_mmm.biliaccelerator.hook.RemoteClient.parseConfigJson(legacyJson)
+        assertTrue(requireNotNull(parsed).allowDrmTechTypeOne)
+        val explicitFalse = """{"enabled":true,"allowDrmTechTypeOne":false}"""
+        val parsedFalse = io.github.jh_mmm.biliaccelerator.hook.RemoteClient.parseConfigJson(explicitFalse)
+        assertFalse(requireNotNull(parsedFalse).allowDrmTechTypeOne)
     }
 
     @Test

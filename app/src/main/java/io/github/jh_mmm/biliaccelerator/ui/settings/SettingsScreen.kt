@@ -432,6 +432,16 @@ fun SettingsScreen(
                                 PreferenceDivider()
 
                                 PreferenceSwitchItem(
+                                    title = "放行 drm_tech_type=1 (NON)",
+                                    summary = moduleDisabledReason ?: "默认开启。按 B 站枚举将 drm_tech_type=1 视为无加密流允许加速，仍拦截其余 DRM 信号；若遇加密内容异常可关闭",
+                                    checked = config.allowDrmTechTypeOne,
+                                    onCheckedChange = { onConfigChange(config.copy(allowDrmTechTypeOne = it)) },
+                                    enabled = config.enabled
+                                )
+
+                                PreferenceDivider()
+
+                                PreferenceSwitchItem(
                                     title = stringResource(R.string.label_port_heuristic),
                                     summary = moduleDisabledReason ?: stringResource(R.string.summary_port_heuristic),
                                     checked = config.portHeuristic,

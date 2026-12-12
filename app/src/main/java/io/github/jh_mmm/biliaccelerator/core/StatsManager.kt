@@ -617,6 +617,7 @@ object StatsManager {
         sb.appendLine("端口启发式: ${if (config.portHeuristic) "开启" else "关闭"}")
         sb.appendLine("BTR 并发加速: ${if (config.enableBtr) "开启 (${config.btrConcurrency}线程, 节点池 ${config.btrCdnPoolSize})" else "关闭"}")
         sb.appendLine("剧集加速: ${if (config.enableEpisodeAcceleration) "开启" else "关闭"}")
+        sb.appendLine("放行 drm_tech_type=1 (NON): ${if (config.allowDrmTechTypeOne) "开启" else "关闭"}")
         if (config.customCdnPool.isNotEmpty()) {
             sb.appendLine("自定义 CDN 节点池: ${config.customCdnPool.size} 个节点")
         }

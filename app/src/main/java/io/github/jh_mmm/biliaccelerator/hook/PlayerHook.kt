@@ -263,12 +263,14 @@ object PlayerHook {
             return null
         }
         // 版权保护/DRM 加密流（Widevine/ChinaDRM/PSSH）绝对不重写至 BTR 本地代理，交由原生直连放行
-        if (BiliAcceleratorCore.hasDrmSignal(originalUrl) || (result.changed && BiliAcceleratorCore.hasDrmSignal(result.finalUrl))) {
+        if (BiliAcceleratorCore.hasDrmSignal(originalUrl, config.allowDrmTechTypeOne) ||
+            (result.changed && BiliAcceleratorCore.hasDrmSignal(result.finalUrl, config.allowDrmTechTypeOne))
+        ) {
             Log.i(TAG, "DRM protected stream detected, bypassing BTR proxy")
             return null
         }
         val mediaUrl = BiliAcceleratorCore.unwrapRelayUrl(originalUrl) ?: originalUrl
-        if (BiliAcceleratorCore.hasDrmSignal(mediaUrl)) return null
+        if (BiliAcceleratorCore.hasDrmSignal(mediaUrl, config.allowDrmTechTypeOne)) return null
         val isEpisode = BiliAcceleratorCore.isEpisodeMediaUrl(mediaUrl) ||
                 (result.changed && BiliAcceleratorCore.isEpisodeMediaUrl(result.finalUrl))
         if (isEpisode && !config.enableEpisodeAcceleration) {
@@ -353,10 +355,10 @@ object PlayerHook {
 
         val effectiveRelay = resolveEffectiveRelay(originalUrl, config)
         val cachedFallback = if (config.enableBtr) {
-            io.github.jh_mmm.biliaccelerator.btr.BtrSessionManager.activeDirectFallback(originalUrl)
+            io.github.jh_mmm.biliaccelerator.btr.BtrSessionManager.activeDirectFallback(originalUrl, config.allowDrmTechTypeOne)
         } else null
         if (cachedFallback != null || effectiveRelay.selection.allUnavailable) {
-            val fallbackUrl = cachedFallback ?: BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl)
+            val fallbackUrl = cachedFallback ?: BiliAcceleratorCore.safeDirectFallbackUrl(originalUrl, config.allowDrmTechTypeOne)
             if (fallbackUrl != null) {
                 notifySafeFallback(originalUrl, fallbackUrl)
                 if (fallbackUrl != originalUrl) return args.toTypedArray().apply { this[strIndex] = fallbackUrl }

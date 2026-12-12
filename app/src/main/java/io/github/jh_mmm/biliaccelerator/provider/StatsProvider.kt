@@ -161,6 +161,7 @@ class StatsProvider : ContentProvider() {
         const val KEY_CUSTOM_CDN_POOL = "cfg_custom_cdn_pool"
         const val KEY_BTR_CDN_POOL_SIZE = "cfg_btr_cdn_pool_size"
         const val KEY_ENABLE_EPISODE_ACCELERATION = "cfg_enable_episode_acceleration"
+        const val KEY_ALLOW_DRM_TECH_TYPE_ONE = "cfg_allow_drm_tech_type_one"
         const val KEY_ENABLE_DEBUG_LOGGING = "cfg_enable_debug_logging"
 
         private val gson = Gson()
@@ -218,6 +219,7 @@ class StatsProvider : ContentProvider() {
                 customCdnPool = customPool,
                 btrCdnPoolSize = sp.getInt(KEY_BTR_CDN_POOL_SIZE, 8).coerceIn(1, 32),
                 enableEpisodeAcceleration = sp.getBoolean(KEY_ENABLE_EPISODE_ACCELERATION, true),
+                allowDrmTechTypeOne = sp.getBoolean(KEY_ALLOW_DRM_TECH_TYPE_ONE, true),
                 enableDebugLogging = sp.getBoolean(KEY_ENABLE_DEBUG_LOGGING, false)
             )
             val proxyHost = BiliAcceleratorCore.resolveProxyHost(config)
@@ -256,6 +258,7 @@ class StatsProvider : ContentProvider() {
                 .putString(KEY_CUSTOM_CDN_POOL, gson.toJson(config.customCdnPool))
                 .putInt(KEY_BTR_CDN_POOL_SIZE, config.btrCdnPoolSize)
                 .putBoolean(KEY_ENABLE_EPISODE_ACCELERATION, config.enableEpisodeAcceleration)
+                .putBoolean(KEY_ALLOW_DRM_TECH_TYPE_ONE, config.allowDrmTechTypeOne)
                 .putBoolean(KEY_ENABLE_DEBUG_LOGGING, config.enableDebugLogging)
                 .apply()
             io.github.jh_mmm.biliaccelerator.core.DebugEventBuffer.setEnabled(config.enableDebugLogging)

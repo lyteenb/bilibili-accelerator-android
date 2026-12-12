@@ -44,6 +44,7 @@ data class AcceleratorConfig(
     val customCdnPool: List<String> = emptyList(),
     val btrCdnPoolSize: Int = 8,
     val enableEpisodeAcceleration: Boolean = true,
+    val allowDrmTechTypeOne: Boolean = true,
     val enableDebugLogging: Boolean = false
 )
 
@@ -309,18 +310,38 @@ object BiliAcceleratorCore {
      * 识别版权保护/DRM 加密流（Widevine/ChinaDRM/PSSH/UGC付费等）：
      * 这类流需要客户端底层硬件解密管线直接处理，BTR 本地代理无法解密，必须原生直连放行。
      */
-    fun hasDrmSignal(url: String): Boolean = anyMediaLayer(url, ::hasLayerDrm)
+    fun hasDrmSignal(url: String, allowDrmTechTypeOne: Boolean = true): Boolean =
+        anyMediaLayer(url) { hasLayerDrm(it, allowDrmTechTypeOne) }
 
-    private fun hasLayerDrm(url: String): Boolean {
+    internal fun hasDrmTechTypeOne(url: String): Boolean = anyMediaLayer(url) { layer ->
+        val lower = layer.lowercase()
+        if ("drm_tech_type" !in lower && '%' !in lower) return@anyMediaLayer false
+        val parsed = layer.toHttpUrlOrNull() ?: return@anyMediaLayer false
+        for (i in 0 until parsed.querySize) {
+            if (parsed.queryParameterName(i).equals("drm_tech_type", ignoreCase = true) &&
+                parsed.queryParameterValue(i)?.trim() == "1"
+            ) return@anyMediaLayer true
+        }
+        false
+    }
+
+    private fun hasLayerDrm(url: String, allowDrmTechTypeOne: Boolean): Boolean {
         val lower = url.lowercase()
         if ("bvc-drm" in lower || "pssh" in lower || "widevine" in lower || "/drm/" in lower) return true
         if ("drm" !in lower && '%' !in lower) return false
         val parsed = url.toHttpUrlOrNull() ?: return "drm" in lower
         // Only explicit negatives are safe. An unknown value or a conflicting duplicate wins.
+        // Bilibili playershared.DrmTechType: 0=UNKNOWN_DRM, 1=NON, 2=FAIR_PLAY, 3=WIDE_VINE.
         for (i in 0 until parsed.querySize) {
+            val value = parsed.queryParameterValue(i)?.trim()?.lowercase()
             when (parsed.queryParameterName(i).lowercase()) {
-                "drm_type", "drm_tech_type", "has_drm" -> when (parsed.queryParameterValue(i)?.lowercase()) {
+                "drm_type", "has_drm" -> when (value) {
                     "0", "false", "non", "none" -> continue
+                    else -> return true
+                }
+                "drm_tech_type" -> when (value) {
+                    "0", "false", "non", "none" -> continue
+                    "1" -> if (allowDrmTechTypeOne) continue else return true
                     else -> return true
                 }
             }
@@ -675,7 +696,7 @@ object BiliAcceleratorCore {
 
     internal fun usesRelay(url: String, config: AcceleratorConfig): Boolean {
         if (isRelayWrapper(url)) return true
-        if (!config.proxyMcdn || hasDrmSignal(url)) return false
+        if (!config.proxyMcdn || hasDrmSignal(url, config.allowDrmTechTypeOne)) return false
         val parsed = parseUri(url) ?: return false
         val isMcdn = isMcdnHost(parsed.host) || parsed.queryParam("os").equals("mcdn", ignoreCase = true)
         if (!shouldProxyMcdn(isMcdn, parsed.path, config)) return false
@@ -699,8 +720,8 @@ object BiliAcceleratorCore {
         return host.takeIf { isValidHost(source) && isBiliCdnHost(it) && !isLiveHost(it) }
     }
 
-    fun safeDirectFallbackUrl(rawUrl: String): String? {
-        if (hasDrmSignal(rawUrl) || isEpisodePreview(rawUrl)) return null
+    fun safeDirectFallbackUrl(rawUrl: String, allowDrmTechTypeOne: Boolean = true): String? {
+        if (hasDrmSignal(rawUrl, allowDrmTechTypeOne) || isEpisodePreview(rawUrl)) return null
         val direct = unwrapRelayUrl(rawUrl) ?: return null
         val url = direct.toHttpUrlOrNull() ?: return null
         if (!direct.startsWith("https://", ignoreCase = true) || !url.isHttps || url.port != 443 ||
@@ -724,7 +745,18 @@ object BiliAcceleratorCore {
             return noChange(original, "loopback-pass", segmentKey = segKey)
         }
         val relayWrapper = (parsed.path.isEmpty() || parsed.path == "/") && isRelayWrapper(original)
-        if (hasDrmSignal(original)) {
+        val drmBlocked = hasDrmSignal(original, config.allowDrmTechTypeOne)
+        if (DebugEventBuffer.isEnabled && hasDrmTechTypeOne(original)) {
+            val outcome = when {
+                !drmBlocked -> "allowed_non_drm"
+                !config.allowDrmTechTypeOne -> "blocked_by_setting"
+                else -> "blocked_other_drm_signal"
+            }
+            DebugEventBuffer.recordLazy("DRM") {
+                "drm_tech_type=1 outcome=$outcome allowDrmTechTypeOne=${config.allowDrmTechTypeOne} host=$hostname"
+            }
+        }
+        if (drmBlocked) {
             return noChange(original, "drm-protected", isPcdn = false, isMcdn = false, segmentKey = segKey)
         }
         if (isEpisodePreview(original)) {
@@ -956,7 +988,7 @@ object BiliAcceleratorCore {
             (config.blockPcdn || !isSchedulerHost(sample.host))
         ) {
             // 对齐 BTR Issue #47：中继/MCDN 地址、DRM 加密地址与 Akamai 地址严禁作为 Donor 生成普通 UPOS 镜像
-            if (!isRelayUrl(sampleUrl) && !isAkamaiHost(sampleUrl) && !hasDrmSignal(sampleUrl)) {
+            if (!isRelayUrl(sampleUrl) && !isAkamaiHost(sampleUrl) && !hasDrmSignal(sampleUrl, config.allowDrmTechTypeOne)) {
                 val candidates = CANDIDATE_POOL.filter { it != target }
                 for (candidate in candidates.take(3)) {
                     val backupRes = rewriteUrl(

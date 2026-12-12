@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Build
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer
 import io.github.jh_mmm.biliaccelerator.core.AcceleratorConfig
 import io.github.jh_mmm.biliaccelerator.core.BiliAcceleratorCore
@@ -129,7 +130,7 @@ object RemoteClient {
             val grace = TimeUnit.NANOSECONDS.toMillis(configGraceNanos)
             if (verifiedAt == 0L || age !in 0 until grace) return
             if (!json.isNullOrEmpty()) {
-                val saved = gson.fromJson(json, AcceleratorConfig::class.java)
+                val saved = parseConfigJson(json)
                 if (saved != null) {
                     synchronized(configRefresh) {
                         if (!hasResolvedConfig) {
@@ -150,6 +151,14 @@ object RemoteClient {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to load local cached config: ${t.message}")
         }
+    }
+
+    internal fun parseConfigJson(json: String): AcceleratorConfig? {
+        val obj = runCatching { JsonParser.parseString(json) }.getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+        val parsed = gson.fromJson(json, AcceleratorConfig::class.java) ?: return null
+        return if (obj != null && !obj.has("allowDrmTechTypeOne")) {
+            parsed.copy(allowDrmTechTypeOne = true)
+        } else parsed
     }
 
     private fun saveConfigToLocalCache(context: Context, config: AcceleratorConfig) {
@@ -257,7 +266,7 @@ object RemoteClient {
                     .edit().putString(KEY_LEGACY_REPORT_KEY, key).apply()
             }
             if (!json.isNullOrEmpty()) {
-                gson.fromJson(json, AcceleratorConfig::class.java)?.let { loaded ->
+                parseConfigJson(json)?.let { loaded ->
                     loaded.copy(mcdnStrategy = BiliAcceleratorCore.normalizeMcdnStrategy(loaded.mcdnStrategy))
                 }
             } else null
