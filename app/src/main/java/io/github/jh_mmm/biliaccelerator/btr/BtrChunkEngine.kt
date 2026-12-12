@@ -386,9 +386,12 @@ object BtrChunkEngine {
             ?.also { session.userAgent = it }
             ?: session.userAgent?.trim()?.takeIf(BtrLocalProxyServer::isUsableClientUserAgent)?.take(1024)
             ?: DEFAULT_USER_AGENT
+        val effectivePlayerReferer = BtrHttpSafety.validatedPlayerReferer(referer)
+            ?.also { session.observedPlayerReferer = it }
+            ?: session.observedPlayerReferer?.let(BtrHttpSafety::validatedPlayerReferer)
         val source = SourceRequest(
             session, stream, effectiveUserAgent,
-            BtrHttpSafety.validatedPlayerReferer(referer), callFactory,
+            effectivePlayerReferer, callFactory,
             BtrRequestTrace.start(session, head, range.isPartial), probeTimeoutMs, canUseDirectRoute
         )
         try {

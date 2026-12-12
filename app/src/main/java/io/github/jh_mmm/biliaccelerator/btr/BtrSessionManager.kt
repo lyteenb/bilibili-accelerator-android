@@ -42,6 +42,7 @@ data class BtrMediaSession(
     internal val isNativeAppStream = sequenceOf(originalUrl, primaryUrl).any { url ->
         BiliAcceleratorCore.unwrapRelayUrl(url)?.toHttpUrlOrNull()?.let(BtrHttpSafety::isNativeAppUrl) == true
     }
+    @Volatile internal var observedPlayerReferer: String? = null
     @Volatile internal var candidatePlan: BtrCandidatePlan? = null
     @Volatile internal var sample: BtrMediaSample? = null
     @Volatile private var lastSuccessfulAuthFallback: String? = null
@@ -240,6 +241,9 @@ object BtrSessionManager {
         if (sessions.size >= MAX_SESSIONS) return null
         val id = UUID.randomUUID().toString().replace("-", "")
         val plan = buildCandidatePlan(primaryUrl, backupUrls, config, isEpisode, originalUrl)
+        val resolvedIsAudio = isAudio ||
+            BiliAcceleratorCore.isAudioTrack(primaryUrl) ||
+            BiliAcceleratorCore.isAudioTrack(originalUrl)
         val referer = if (isEpisode) BANGUMI_REFERER else DEFAULT_REFERER
         val session = BtrMediaSession(
             sessionId = id,
@@ -247,7 +251,7 @@ object BtrSessionManager {
             backupUrls = plan.backupUrls,
             userAgent = userAgent,
             referer = referer,
-            isAudio = isAudio,
+            isAudio = resolvedIsAudio,
             isEpisode = isEpisode,
             originalUrl = originalUrl,
             config = config

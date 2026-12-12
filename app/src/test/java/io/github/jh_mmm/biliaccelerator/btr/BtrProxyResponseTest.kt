@@ -1376,6 +1376,48 @@ class BtrProxyResponseTest {
         assertEquals(customAgent, request(null))
     }
 
+    @Test
+    fun validatedPlayerRefererIsReusedAcrossRequestsInSameSession() {
+        val nativeUrl = "$primary?platform=android"
+        val media = session(nativeUrl, maxNodes = 1)
+        val content = byteArrayOf(7)
+        val seenReferers = mutableListOf<String?>()
+        val responder: (Request) -> Response = { req ->
+            seenReferers += req.header("Referer")
+            rangedResponse(req, content)
+        }
+
+        run(media, "bytes=0-0", referer = null, responder = responder)
+        assertNull(seenReferers.removeAt(0))
+        assertNull(media.observedPlayerReferer)
+
+        run(media, "bytes=0-0", referer = "https://www.bilibili.com/video/BV1test?secret=1#frag", responder = responder)
+        assertEquals("https://www.bilibili.com/video/BV1test", seenReferers.removeAt(0))
+        assertEquals("https://www.bilibili.com/video/BV1test", media.observedPlayerReferer)
+
+        run(media, "bytes=0-0", referer = null, responder = responder)
+        assertEquals("https://www.bilibili.com/video/BV1test", seenReferers.removeAt(0))
+
+        run(media, "bytes=0-0", referer = "https://evil.example/video/BV1test", responder = responder)
+        assertEquals("https://www.bilibili.com/video/BV1test", seenReferers.removeAt(0))
+        assertEquals("https://www.bilibili.com/video/BV1test", media.observedPlayerReferer)
+    }
+
+    @Test
+    fun registerNormalizesAudioTrackWhenFlagIsOmitted() {
+        val audioUrl = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/34567-1-30280.m4s"
+        val audioId = requireNotNull(BtrSessionManager.register(audioUrl, isAudio = false))
+        assertTrue(requireNotNull(BtrSessionManager.get(audioId)).isAudio)
+
+        val relayAudio = wrap("proxy-tf-all-ws.bilivideo.com", audioUrl)
+        val relayAudioId = requireNotNull(BtrSessionManager.register(relayAudio, isAudio = false))
+        assertTrue(requireNotNull(BtrSessionManager.get(relayAudioId)).isAudio)
+
+        val videoUrl = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/54/12/34567-1-100024.m4s"
+        val videoId = requireNotNull(BtrSessionManager.register(videoUrl, isAudio = false))
+        assertFalse(requireNotNull(BtrSessionManager.get(videoId)).isAudio)
+    }
+
     private fun run(
         session: BtrMediaSession,
         range: String? = null,
