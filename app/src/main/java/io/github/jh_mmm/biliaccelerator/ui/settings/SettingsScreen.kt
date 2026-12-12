@@ -971,7 +971,7 @@ private fun ProxyHostDialog(
         val cleaned = BiliAcceleratorCore.cleanHost(customHost).substringBefore(':').lowercase()
         when {
             cleaned.isBlank() -> onSelect(presets.first().first)
-            BiliAcceleratorCore.isOfficialBiliHost(cleaned) -> onSelect(cleaned)
+            BiliAcceleratorCore.isVodHost(cleaned) -> onSelect(cleaned)
             else -> customHostError = true
         }
     }

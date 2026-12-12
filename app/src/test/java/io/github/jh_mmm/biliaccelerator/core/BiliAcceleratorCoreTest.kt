@@ -35,6 +35,61 @@ class BiliAcceleratorCoreTest {
     )
 
     @Test
+    fun schedulerRecoveryRespectsPcdnToggleWithoutDisablingMcdn() {
+        val disabled = defaultConfig.copy(blockPcdn = false)
+        for (host in listOf("xy123.szbdyd.com", "xy.mountaintoys.cn")) {
+            val url = "https://$host/upgcxcode/test.m4s?xy_usource=upos-sz-mirrorali.bilivideo.com"
+            assertFalse(BiliAcceleratorCore.rewriteUrl(url, disabled).changed)
+            assertEquals(listOf(url), BiliAcceleratorCore.filterAndFillBackupUrls(listOf(url), disabled))
+            assertFalse(BiliAcceleratorCore.usesRelay(url, disabled))
+            val mcdn = "$url&os=mcdn"
+            assertTrue(BiliAcceleratorCore.usesRelay(mcdn, disabled))
+            assertEquals("mcdn-proxy", BiliAcceleratorCore.rewriteUrl(mcdn, disabled).reason)
+            assertFalse(BiliAcceleratorCore.rewriteUrl(mcdn, disabled.copy(proxyMcdn = false)).changed)
+        }
+    }
+
+    @Test
+    fun liveHostsCannotBeSelectedForVod() {
+        for (host in listOf("live-play.bilivideo.com", "A-GOTCHA01.bilivideo.cn", "live.bilibili.com")) {
+            val config = defaultConfig.copy(targetHost = host, proxyHost = host, customCdnPool = listOf(host))
+            assertTrue(BiliAcceleratorCore.normalizeCustomCdnPool(config.customCdnPool, null).isEmpty())
+            assertFalse(BiliAcceleratorCore.isLiveHost(BiliAcceleratorCore.resolveTargetHost(config)))
+            assertFalse(BiliAcceleratorCore.isLiveHost(BiliAcceleratorCore.resolveProxyHost(config)))
+            val live = "https://$host/upgcxcode/test.m4s"
+            assertFalse(BiliAcceleratorCore.rewriteUrl(live, config.copy(forceUpos = true)).changed)
+        }
+    }
+
+    @Test
+    fun drmNegativesNeverOverrideAProtectedSignal() {
+        val base = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/test.m4s?"
+        for (flag in listOf("drm_tech_type=0", "drm_tech_type=NONE", "has_drm=false", "other_drm_type=1")) {
+            assertFalse(flag, BiliAcceleratorCore.hasDrmSignal(base + flag))
+        }
+        for (flag in listOf("drm_type=01", "drm_type=0&DRM_TYPE=1", "drm_type=2&drm_type=0",
+            "drm_tech_type=1", "drm_tech_type=", "has_drm=true", "drm%5Ftype=2", "has_drm=0&pssh=abc")) {
+            assertTrue(flag, BiliAcceleratorCore.hasDrmSignal(base + flag))
+        }
+    }
+
+    @Test
+    fun protectedFlagsOnEveryRelayLayerBypassRewriteAndFallback() {
+        val media = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/test.m4s"
+        fun wrap(url: String) = "https://proxy-tf-all-tx.bilivideo.com/?url=" +
+            java.net.URLEncoder.encode(url, "UTF-8")
+        for (flag in listOf("preview=1", "IS_TRIAL=1", "has_drm=1")) {
+            for (url in listOf(wrap(wrap("$media?$flag")), wrap(wrap(media) + "&$flag"), wrap(wrap(media)) + "&$flag")) {
+                val result = BiliAcceleratorCore.rewriteUrl(url, defaultConfig)
+                assertEquals(if (flag == "has_drm=1") "drm-protected" else "episode-preview-pass", result.reason)
+                assertFalse(result.changed)
+                assertNull(BiliAcceleratorCore.safeDirectFallbackUrl(url))
+                assertEquals(listOf(url), BiliAcceleratorCore.filterAndFillBackupUrls(listOf(url), defaultConfig))
+            }
+        }
+    }
+
+    @Test
     fun testSzbdydSchedulerSourceRecovery() {
         val original = "http://xy123.szbdyd.com:8080/upgcxcode/54/12/34567.m4s?e=123&deadline=456&xy_usource=upos-sz-mirrorali.bilivideo.com"
         val result = BiliAcceleratorCore.rewriteUrl(original, defaultConfig)

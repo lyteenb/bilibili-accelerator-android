@@ -169,7 +169,8 @@ internal data class BtrCandidatePlan(
     val isDirectUpos: Boolean,
     val hasMultiSource: Boolean,
     val synthesizedUrls: Set<String>,
-    val authFallbackUrl: String?
+    val authFallbackUrl: String?,
+    val backupDeadlines: Map<String, Long>
 )
 
 object BtrSessionManager {
@@ -301,13 +302,19 @@ object BtrSessionManager {
                 uri.path.contains("/upgcxcode/") &&
                 BiliAcceleratorCore.isBiliCdnHost(primaryHost) &&
                 !BiliAcceleratorCore.isAkamaiHost(primaryHost)
+        val deadlines = mutableMapOf<String, Long>()
+        val nowSeconds = System.currentTimeMillis() / 1000L
         val sameMediaBackups = backupUrls.asSequence()
             .filter { BtrHttpSafety.isAllowedUpstreamUrl(it) && it != primaryUrl }
             .filter { !BiliAcceleratorCore.isLiveMediaUrl("", it) &&
-                !BiliAcceleratorCore.hasDrmSignal(BiliAcceleratorCore.unwrapRelayUrl(it).orEmpty()) &&
-                !BiliAcceleratorCore.isEpisodePreview(BiliAcceleratorCore.unwrapRelayUrl(it).orEmpty()) }
+                !BiliAcceleratorCore.hasDrmSignal(it) && !BiliAcceleratorCore.isEpisodePreview(it) }
             .filter { identity != null && BiliAcceleratorCore.mediaIdentity(it) == identity }
             .distinct()
+            .onEach { url ->
+                url.toHttpUrlOrNull()?.let(BtrSignatureExpiry::expiresAt)?.let { deadlines[url] = it }
+            }
+            // Stable demotion before the pool cap. Keep unknown signatures and last-resort URLs.
+            .sortedBy { (deadlines[it] ?: Long.MAX_VALUE) <= nowSeconds }
             .toList()
         val safeExplicitBackups = sameMediaBackups
             .filter { BiliAcceleratorCore.isRelayUrl(it) == isRelay }
@@ -351,7 +358,8 @@ object BtrSessionManager {
             isDirectUpos = isDirectUpos,
             hasMultiSource = candidateHosts.size >= 2,
             synthesizedUrls = finalBackups.filterNot { it in safeExplicitBackups }.toSet(),
-            authFallbackUrl = authFallbackUrl
+            authFallbackUrl = authFallbackUrl,
+            backupDeadlines = deadlines.filterKeys { it in finalBackups || it == authFallbackUrl }
         )
     }
 
@@ -448,6 +456,7 @@ object BtrSessionManager {
         config: AcceleratorConfig? = null,
         isEpisode: Boolean = false
     ): List<String> {
+        if (BiliAcceleratorCore.isEpisodePreview(primaryUrl)) return emptyList()
         val relayBackups = synthesizeRelayWrapperBackups(primaryUrl, config)
         if (relayBackups.isNotEmpty()) return relayBackups
 
@@ -512,7 +521,8 @@ object BtrSessionManager {
         val uri = BiliAcceleratorCore.parseUri(primaryUrl) ?: return emptyList()
         val host = BiliAcceleratorCore.cleanHost(uri.host).lowercase()
         if (!BiliAcceleratorCore.isRelayWrapper(primaryUrl) ||
-            !BtrHttpSafety.isAllowedUpstreamUrl(primaryUrl)
+            !BtrHttpSafety.isAllowedUpstreamUrl(primaryUrl) ||
+            BiliAcceleratorCore.hasDrmSignal(primaryUrl) || BiliAcceleratorCore.isEpisodePreview(primaryUrl)
         ) return emptyList()
         // Swapping the relay may keep the inner signature intact, but never use a local URL as its source.
         val inner = BiliAcceleratorCore.unwrapRelayUrl(primaryUrl)?.let(BiliAcceleratorCore::parseUri)
@@ -521,7 +531,7 @@ object BtrSessionManager {
         val preferred = config?.proxyHost?.let { BiliAcceleratorCore.cleanHost(it).lowercase() }
         val candidates = (listOfNotNull(preferred) + BiliAcceleratorCore.OFFICIAL_RELAY_HOSTS)
             .map { BiliAcceleratorCore.cleanHost(it).lowercase() }
-            .filter { BiliAcceleratorCore.isOfficialBiliHost(it) && it != host }
+            .filter { BiliAcceleratorCore.isVodHost(it) && it != host }
             .distinct()
         val limit = config?.btrCdnPoolSize?.coerceIn(1, 32) ?: candidates.size
         return candidates.take(limit).map { candidate -> uri.replaceAuthority(candidate) }

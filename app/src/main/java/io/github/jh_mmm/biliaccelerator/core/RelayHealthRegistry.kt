@@ -103,7 +103,7 @@ object RelayHealthRegistry {
 
     private fun normalizedRelayHost(raw: String): String? {
         val host = BiliAcceleratorCore.cleanHost(raw).lowercase().substringBefore(':')
-        if (!BiliAcceleratorCore.isOfficialBiliHost(host)) return null
+        if (!BiliAcceleratorCore.isVodHost(host)) return null
         return host
     }
 

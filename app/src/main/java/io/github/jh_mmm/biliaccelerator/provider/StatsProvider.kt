@@ -192,9 +192,7 @@ class StatsProvider : ContentProvider() {
             val rawTarget = sp.getString(KEY_TARGET_HOST, BiliAcceleratorCore.defaultTargetHost())
                 ?: BiliAcceleratorCore.defaultTargetHost()
             val cleanTarget = BiliAcceleratorCore.cleanHost(rawTarget).substringBefore(':').lowercase()
-            val targetHost = if (BiliAcceleratorCore.isBiliCdnHost(cleanTarget) ||
-                BiliAcceleratorCore.isOfficialBiliHost(cleanTarget)
-            ) {
+            val targetHost = if (BiliAcceleratorCore.isVodHost(cleanTarget)) {
                 cleanTarget
             } else {
                 BiliAcceleratorCore.defaultTargetHost()
@@ -233,6 +231,8 @@ class StatsProvider : ContentProvider() {
             val sp = context.getSharedPreferences(PREFS_CONFIG, Context.MODE_PRIVATE)
             val proxyHost = BiliAcceleratorCore.resolveProxyHost(requestedConfig)
             val config = requestedConfig.copy(
+                targetHost = requestedConfig.targetHost.takeUnless { BiliAcceleratorCore.isLiveHost(it) }
+                    ?: BiliAcceleratorCore.defaultTargetHost(),
                 proxyHost = proxyHost,
                 mcdnStrategy = BiliAcceleratorCore.normalizeMcdnStrategy(requestedConfig.mcdnStrategy),
                 customCdnPool = BiliAcceleratorCore.normalizeCustomCdnPool(requestedConfig.customCdnPool, proxyHost)

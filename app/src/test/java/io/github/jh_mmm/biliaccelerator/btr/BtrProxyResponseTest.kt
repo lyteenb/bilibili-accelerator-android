@@ -482,6 +482,97 @@ class BtrProxyResponseTest {
     }
 
     @Test
+    fun expiredBackupsAreDemotedBeforePoolLimitAndRemainUsableAsLastResort() {
+        val expired = "$backup?deadline=1600000000"
+        val valid = "$backup?expires=4000000000"
+        val unknown = "$backup?e=opaque"
+        val config = AcceleratorConfig(btrCdnPoolSize = 2)
+        fun plan(vararg urls: String) = BtrSessionManager.buildCandidatePlan(primary, urls.toList(), config)
+        assertEquals(listOf(valid), plan(expired, valid).backupUrls)
+        assertEquals(listOf(unknown), plan(expired, unknown, valid).backupUrls)
+        assertEquals(listOf(expired), plan(expired, "$valid&qn=64").backupUrls)
+        val relay = wrap("proxy-tf-all-ws.bilivideo.com", primary)
+        val native = BtrSessionManager.buildCandidatePlan(relay, listOf(expired, valid), config, originalUrl = primary)
+        assertEquals(valid, native.authFallbackUrl)
+        val media = session(primary, listOf(expired), maxNodes = 2)
+        val data = ByteArray(64) { it.toByte() }
+        val result = run(media) {
+            if (it.url.toString() == expired) rangedResponse(it, data) else response(it, 403)
+        }
+        assertArrayEquals(data, result.body)
+    }
+
+    @Test
+    fun rotationDoesNotPromoteExpiredBackupsOverWorkingPrimary() {
+        val expired = "$backup?deadline=1600000000"
+        val media = session(primary, listOf(expired), maxNodes = 2)
+        val data = ByteArray(640_000) { (it % 251).toByte() }
+        val seen = ConcurrentLinkedQueue<String>()
+        val result = run(media) {
+            seen.add(it.url.toString())
+            rangedResponse(it, data)
+        }
+        assertArrayEquals(data, result.body)
+        assertTrue(seen.size > 2)
+        assertFalse(expired in seen)
+    }
+
+    @Test
+    fun headAndTailSeekKeepLongOffsetsAcrossFourGiB() {
+        for (total in listOf(3L shl 30, (4L shl 30) + 17)) {
+            val media = session("$primary?size=$total", maxNodes = 1)
+            val head = run(media, head = true) {
+                assertEquals("HEAD", it.method)
+                response(it, 200).newBuilder().header("Content-Length", total.toString()).build()
+            }
+            assertTrue(head.headers, head.headers.contains("Content-Length: $total"))
+            assertEquals(0, head.body.size)
+            val tail = run(media, "bytes=-8") { request ->
+                val span = requireNotNull(BtrRangeRequest.parse(request.header("Range"))?.resolve(total))
+                assertTrue(span.length in 1L..131072L)
+                val data = ByteArray(span.length.toInt()) { (span.start + it).toByte() }
+                response(request, 206, data, "bytes ${span.start}-${span.end}/$total", data.size)
+            }
+            assertTrue(tail.headers, tail.headers.contains("Content-Range: bytes ${total - 8}-${total - 1}/$total"))
+            assertArrayEquals(ByteArray(8) { (total - 8 + it).toByte() }, tail.body)
+        }
+    }
+
+    @Test
+    fun invalidOrTruncatedProbeCannotCommitHeadersOrContaminateBackupBytes() {
+        val data = ByteArray(32) { it.toByte() }
+        for (range in listOf("bytes 0-31/*", "bytes 1-31/32", "bytes 0-31/32")) {
+            val media = session(primary, listOf(backup), maxNodes = 2)
+            val result = run(media) {
+                if (it.url.toString() == primary) {
+                    val size = if (range == "bytes 0-31/32") 31 else 32
+                    response(it, 206, ByteArray(size) { -1 }, range, 32)
+                } else rangedResponse(it, data)
+            }
+            assertTrue(media.isUrlRejected(primary))
+            assertEquals("HTTP/1.1 200 OK", result.status)
+            assertArrayEquals(data, result.body)
+        }
+    }
+
+    @Test
+    fun changedChunkTotalCannotBeSplicedIntoVerifiedStream() {
+        val media = session(primary, listOf(backup), maxNodes = 2)
+        val data = ByteArray(180_000) { it.toByte() }
+        val sample = BtrMediaSample(data.size.toLong(), 0, data.copyOf(65_536))
+        media.cacheSample(sample, "video/mp4", primary, BtrVerifiedResource(primary.toHttpUrl()))
+            .markVerified(backup, BtrVerifiedResource(backup.toHttpUrl()))
+        val seek = run(media, "bytes=130000-130099") {
+            if (it.url.toString() == primary) {
+                response(it, 206, ByteArray(100) { -1 }, "bytes 130000-130099/180001", 100)
+            } else rangedResponse(it, data)
+        }
+        assertTrue(media.isUrlRejected(primary))
+        assertTrue(seek.headers.contains("Content-Range: bytes 130000-130099/180000"))
+        assertArrayEquals(data.copyOfRange(130000, 130100), seek.body)
+    }
+
+    @Test
     fun normalSingleByteSuffixAndUnsatisfiableRangesHaveAccurateHeadersAndPayloads() {
         val content = ByteArray(32) { it.toByte() }
         val source: (Request) -> Response = { rangedResponse(it, content) }

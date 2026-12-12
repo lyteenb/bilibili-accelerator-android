@@ -365,6 +365,7 @@ object PlayerHook {
         }
 
         val result = BiliAcceleratorCore.rewriteUrl(originalUrl, effectiveRelay.config)
+        if (result.changed && BiliAcceleratorCore.isEpisodePreview(result.finalUrl)) return null
         val btrUrl = tryRewriteToBtr(originalUrl, result, effectiveRelay.config, builderInstance)
         if (btrUrl != null) {
             Log.i(TAG, "Rewrote media url to BTR proxy: ${result.originalHost} -> 127.0.0.1:${io.github.jh_mmm.biliaccelerator.btr.BtrLocalProxyServer.port}")

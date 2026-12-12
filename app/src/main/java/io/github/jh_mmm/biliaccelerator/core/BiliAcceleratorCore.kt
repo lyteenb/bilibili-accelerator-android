@@ -148,8 +148,12 @@ object BiliAcceleratorCore {
         return if (isOverseasEnvironment()) OVERSEAS_CANDIDATE_POOL.first() else MAINLAND_CANDIDATE_POOL.first()
     }
 
+    internal fun isLiveHost(host: String): Boolean =
+        host.contains("gotcha", ignoreCase = true) || host.contains("live-play", ignoreCase = true) ||
+            host.equals("live.bilibili.com", ignoreCase = true) || host.endsWith(".live.bilibili.com", ignoreCase = true)
+
     internal fun isUnsuitableMirrorHost(host: String, proxyHost: String?): Boolean =
-        isKnownP2pHost(host) || isMcdnHost(host) || host.startsWith("proxy-") ||
+        isLiveHost(host) || isKnownP2pHost(host) || isMcdnHost(host) || host.startsWith("proxy-") ||
             host == proxyHost || host.contains("-bcache-") || host.contains(".bcache.")
 
     internal fun normalizeCustomCdnPool(hosts: List<String?>?, proxyHost: String?): List<String> =
@@ -286,7 +290,7 @@ object BiliAcceleratorCore {
 
     fun resolveProxyHost(config: AcceleratorConfig): String {
         val cleaned = cleanHost(config.proxyHost).substringBefore(':').lowercase()
-        return if (isOfficialBiliHost(cleaned)) cleaned else "proxy-tf-all-ws.bilivideo.com"
+        return if (isVodHost(cleaned)) cleaned else "proxy-tf-all-ws.bilivideo.com"
     }
 
     private val KNOWN_P2P_SUFFIXES = listOf(
@@ -305,16 +309,23 @@ object BiliAcceleratorCore {
      * 识别版权保护/DRM 加密流（Widevine/ChinaDRM/PSSH/UGC付费等）：
      * 这类流需要客户端底层硬件解密管线直接处理，BTR 本地代理无法解密，必须原生直连放行。
      */
-    fun hasDrmSignal(url: String): Boolean {
-        if (url.isBlank()) return false
+    fun hasDrmSignal(url: String): Boolean = anyMediaLayer(url, ::hasLayerDrm)
+
+    private fun hasLayerDrm(url: String): Boolean {
         val lower = url.lowercase()
-        return lower.contains("drm_tech_type") ||
-                (lower.contains("drm_type=") && !lower.contains("drm_type=0")) ||
-                lower.contains("bvc-drm") ||
-                lower.contains("pssh") ||
-                lower.contains("widevine") ||
-                lower.contains("/drm/") ||
-                lower.contains("has_drm=1")
+        if ("bvc-drm" in lower || "pssh" in lower || "widevine" in lower || "/drm/" in lower) return true
+        if ("drm" !in lower && '%' !in lower) return false
+        val parsed = url.toHttpUrlOrNull() ?: return "drm" in lower
+        // Only explicit negatives are safe. An unknown value or a conflicting duplicate wins.
+        for (i in 0 until parsed.querySize) {
+            when (parsed.queryParameterName(i).lowercase()) {
+                "drm_type", "drm_tech_type", "has_drm" -> when (parsed.queryParameterValue(i)?.lowercase()) {
+                    "0", "false", "non", "none" -> continue
+                    else -> return true
+                }
+            }
+        }
+        return false
     }
 
     fun hasMediaSignal(url: String): Boolean {
@@ -401,6 +412,8 @@ object BiliAcceleratorCore {
                 h.endsWith(".bilivideo.net") ||
                 isBiliAkamaiHost(h)
     }
+
+    internal fun isVodHost(host: String): Boolean = isOfficialBiliHost(host) && !isLiveHost(host)
 
     fun isOfficialBiliHost(raw: String?): Boolean {
         val h = cleanHost(raw).lowercase().substringBefore(':')
@@ -556,14 +569,15 @@ object BiliAcceleratorCore {
      */
     private val previewFlag = Regex("""[?&](?:is_preview|preview|is_trial|trial)=1(?:&|$)""", RegexOption.IGNORE_CASE)
 
-    fun isEpisodePreview(url: String): Boolean {
-        if (url.isBlank()) return false
-        val mediaUrl = if (url.contains("?url=") || url.contains("&url=")) {
-            unwrapRelayUrl(url) ?: url
-        } else {
-            url
-        }
-        return previewFlag.containsMatchIn(mediaUrl.substringBefore('#'))
+    fun isEpisodePreview(url: String): Boolean = anyMediaLayer(url) {
+        previewFlag.containsMatchIn(it.substringBefore('#'))
+    }
+
+    private inline fun anyMediaLayer(url: String, matches: (String) -> Boolean): Boolean {
+        if (matches(url)) return true
+        if (!url.contains("?url=") && !url.contains("&url=") && '%' !in url) return false
+        // A wrapper may carry its own entitlement flags. Reject ambiguous nesting.
+        return unwrapRelayUrl(url) { if (matches(it)) return true } == null
     }
 
     private val AUDIO_REP_REGEX = Regex("""-(302\d{2}|3025\d)\.(m4s|mp4)""", RegexOption.IGNORE_CASE)
@@ -602,7 +616,10 @@ object BiliAcceleratorCore {
         val cleanedTarget = cleanHost(config.targetHost)
         val targetHostOnly = cleanedTarget.substringBefore(':')
         val effectivePool = getEffectiveCdnPool(config)
-        return if (isValidHost(cleanedTarget) && (isBiliCdnHost(targetHostOnly) || effectivePool.contains(targetHostOnly) || CANDIDATE_POOL.contains(targetHostOnly)) && !isAkamaiHost(targetHostOnly)) {
+        return if (isValidHost(cleanedTarget) && !isLiveHost(targetHostOnly) &&
+            (isBiliCdnHost(targetHostOnly) || targetHostOnly in effectivePool || targetHostOnly in CANDIDATE_POOL) &&
+            !isAkamaiHost(targetHostOnly)
+        ) {
             targetHostOnly
         } else {
             effectivePool.firstOrNull() ?: CANDIDATE_POOL[0]
@@ -626,11 +643,14 @@ object BiliAcceleratorCore {
             !parsed.queryParam("url").isNullOrBlank()
     }
 
-    internal fun unwrapRelayUrl(url: String): String? {
+    internal fun unwrapRelayUrl(url: String): String? = unwrapRelayUrl(url) {}
+
+    private inline fun unwrapRelayUrl(url: String, visit: (String) -> Unit): String? {
         var current = url
         repeat(3) {
             if (!isRelayWrapper(current)) return current
             current = parseUri(current)?.queryParam?.invoke("url") ?: return null
+            visit(current)
         }
         return current.takeUnless(::isRelayWrapper)
     }
@@ -660,7 +680,7 @@ object BiliAcceleratorCore {
         val isMcdn = isMcdnHost(parsed.host) || parsed.queryParam("os").equals("mcdn", ignoreCase = true)
         if (!shouldProxyMcdn(isMcdn, parsed.path, config)) return false
         val hostBound = hasHostBoundSignature(parsed)
-        return !(hostBound && isAkamaiHost(parsed.host)) && schedulerSourceHost(parsed, hostBound) == null
+        return !(hostBound && isAkamaiHost(parsed.host)) && schedulerSourceHost(parsed, hostBound, config.blockPcdn) == null
     }
 
     private fun isSchedulerHost(hostname: String): Boolean {
@@ -669,24 +689,25 @@ object BiliAcceleratorCore {
             host == "mountaintoys.cn" || host.endsWith(".mountaintoys.cn")
     }
 
-    private fun schedulerSourceHost(parsed: ParsedUri, hostBound: Boolean): String? {
-        if (hostBound || !isSchedulerHost(parsed.host)) return null
+    private fun schedulerSourceHost(parsed: ParsedUri, hostBound: Boolean, blockPcdn: Boolean): String? {
+        if (!blockPcdn || hostBound || !isSchedulerHost(parsed.host)) return null
         if (parsed.queryParam("os").equals("mcdn", ignoreCase = true) ||
             parsed.path.startsWith("/v1/resource/", ignoreCase = true)
         ) return null
         val source = cleanHost(parsed.queryParam("xy_usource"))
         val host = source.substringBefore(':')
-        return host.takeIf { isValidHost(source) && isBiliCdnHost(it) }
+        return host.takeIf { isValidHost(source) && isBiliCdnHost(it) && !isLiveHost(it) }
     }
 
     fun safeDirectFallbackUrl(rawUrl: String): String? {
+        if (hasDrmSignal(rawUrl) || isEpisodePreview(rawUrl)) return null
         val direct = unwrapRelayUrl(rawUrl) ?: return null
         val url = direct.toHttpUrlOrNull() ?: return null
         if (!direct.startsWith("https://", ignoreCase = true) || !url.isHttps || url.port != 443 ||
             url.username.isNotEmpty() || url.password.isNotEmpty() ||
             !isOfficialBiliHost(url.host) || isKnownP2pHost(url.host) ||
             isRelayUrl(direct) || isLiveMediaUrl(url.encodedPath, direct) ||
-            hasDrmSignal(direct) || isEpisodePreview(direct) || !hasMediaSignal(url.encodedPath)
+            !hasMediaSignal(url.encodedPath)
         ) return null
         return direct
     }
@@ -703,7 +724,7 @@ object BiliAcceleratorCore {
             return noChange(original, "loopback-pass", segmentKey = segKey)
         }
         val relayWrapper = (parsed.path.isEmpty() || parsed.path == "/") && isRelayWrapper(original)
-        if (hasDrmSignal(original) || (relayWrapper && hasDrmSignal(unwrapRelayUrl(original).orEmpty()))) {
+        if (hasDrmSignal(original)) {
             return noChange(original, "drm-protected", isPcdn = false, isMcdn = false, segmentKey = segKey)
         }
         if (isEpisodePreview(original)) {
@@ -761,7 +782,7 @@ object BiliAcceleratorCore {
         }
 
         // 1. szbdyd / mountaintoys 调度器：直接恢复 xy_usource 参数所携带的真实原生 CDN 域名
-        val sourceHost = schedulerSourceHost(parsed, hostBound)
+        val sourceHost = schedulerSourceHost(parsed, hostBound, config.blockPcdn)
         if (sourceHost != null) {
             val rewritten = parsed.replaceAuthority(sourceHost)
             val reason = if (hostname == "mountaintoys.cn" || hostname.endsWith(".mountaintoys.cn")) "mountaintoys-source" else "szbdyd-source"
@@ -917,6 +938,7 @@ object BiliAcceleratorCore {
         for (url in rawList) {
             val res = rewriteUrl(url, config)
             if (res.changed) {
+                if (isEpisodePreview(res.finalUrl)) return rawList
                 onRewrite?.invoke(res)
                 filtered.add(res.finalUrl)
             } else if (!res.isPcdn || !config.blockPcdn || res.reason == "edge-bound-pass") {
@@ -930,7 +952,8 @@ object BiliAcceleratorCore {
         val sampleUrl = rawList.firstOrNull()
         val sample = sampleUrl?.let(::parseUri)
         if (!hasCleanOfficial && sampleUrl != null && sample != null &&
-            !isLoopbackHost(sample.host) && !hasHostBoundSignature(sample)
+            !isLoopbackHost(sample.host) && !hasHostBoundSignature(sample) &&
+            (config.blockPcdn || !isSchedulerHost(sample.host))
         ) {
             // 对齐 BTR Issue #47：中继/MCDN 地址、DRM 加密地址与 Akamai 地址严禁作为 Donor 生成普通 UPOS 镜像
             if (!isRelayUrl(sampleUrl) && !isAkamaiHost(sampleUrl) && !hasDrmSignal(sampleUrl)) {

@@ -13,18 +13,21 @@ internal object BtrSignatureExpiry {
     private const val EXPIRING_SECONDS = 60L
 
     fun classify(url: HttpUrl, nowSeconds: Long): PlaybackDebugExpiry {
-        val outer = deadline(url)
-        val inner = if (url.queryParameter("url") != null) {
-            BiliAcceleratorCore.unwrapRelayUrl(url.toString())?.toHttpUrlOrNull()
-                ?.takeUnless { it == url }?.let(::deadline)
-        } else null
-        val expires = if (outer != null && inner != null) minOf(outer, inner) else outer ?: inner
-            ?: return PlaybackDebugExpiry.UNKNOWN
+        val expires = expiresAt(url) ?: return PlaybackDebugExpiry.UNKNOWN
         return when {
             expires <= nowSeconds -> PlaybackDebugExpiry.EXPIRED
             expires - nowSeconds <= EXPIRING_SECONDS -> PlaybackDebugExpiry.EXPIRING
             else -> PlaybackDebugExpiry.VALID
         }
+    }
+
+    fun expiresAt(url: HttpUrl): Long? {
+        val outer = deadline(url)
+        val inner = if (url.queryParameter("url") != null) {
+            BiliAcceleratorCore.unwrapRelayUrl(url.toString())?.toHttpUrlOrNull()
+                ?.takeUnless { it == url }?.let(::deadline)
+        } else null
+        return if (outer != null && inner != null) minOf(outer, inner) else outer ?: inner
     }
 
     private fun deadline(url: HttpUrl): Long? {

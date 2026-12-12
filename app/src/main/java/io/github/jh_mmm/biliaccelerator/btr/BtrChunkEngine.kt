@@ -288,6 +288,7 @@ object BtrChunkEngine {
         val trace: BtrRequestTrace?,
         val probeTimeoutMs: Long,
         val canUseDirectRoute: (String) -> Boolean,
+        val plan: BtrCandidatePlan? = session.candidatePlan,
         val excludedFallbackUrl: String? = null,
         val seekAuthFallback: SeekAuthFallback? = null,
         val failures: AtomicInteger = AtomicInteger(),
@@ -422,10 +423,11 @@ object BtrChunkEngine {
     ) {
         val session = source.session
         val stream = source.stream
-        val plan = session.candidatePlan
+        val plan = source.plan
         val authFallback = plan?.authFallbackUrl
         val preferredFallback = authFallback?.takeIf {
             session.hasSuccessfulAuthFallback(it) && session.sample?.isVerified(it) == true &&
+                (plan.backupDeadlines[it] ?: Long.MAX_VALUE) > System.currentTimeMillis() / 1000L &&
                 !session.isUrlRejected(it) && !isHostPenalized(extractHostname(it))
         }
         val originalCandidates = (listOf(session.primaryUrl) + (plan?.backupUrls ?: session.backupUrls))
@@ -818,6 +820,12 @@ object BtrChunkEngine {
         attempt: (String) -> T?
     ): T? {
         val waiting = orderedRoutes.toMutableList()
+        // Recheck time after EWMA rotation, including seeks on a long-lived session.
+        val deadlines = source.plan?.backupDeadlines.orEmpty()
+        if (waiting.size > 1 && deadlines.isNotEmpty()) {
+            val now = System.currentTimeMillis() / 1000L
+            if (deadlines.values.any { it <= now }) waiting.sortBy { (deadlines[it] ?: Long.MAX_VALUE) <= now }
+        }
         var waitStarted: Long? = null
         var seekFallbackQueued = false
         var reserveQueued = reserveRoutes.isEmpty()
@@ -835,7 +843,8 @@ object BtrChunkEngine {
             if (source.stream.isClosed) break
             // Another in-flight chunk can authorize the fallback while we are waiting for a host slot.
             if (!seekFallbackQueued && seekFallback?.isAllowed() == true) {
-                waiting.add(0, seekFallback.url)
+                val expired = (deadlines[seekFallback.url] ?: Long.MAX_VALUE) <= System.currentTimeMillis() / 1000L
+                waiting.add(if (expired) waiting.size else 0, seekFallback.url)
                 seekFallbackQueued = true
                 continue
             }
